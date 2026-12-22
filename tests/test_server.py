@@ -157,6 +157,8 @@ def test_single_credential_uses_legacy_data_file(tmp_path: Path) -> None:
         status, board = request(port, "GET", "/api/board", auth=auth)
         assert status == 200
         assert board["cards"][0]["title"] == "Existing deploy board"
+        assert [column["id"] for column in board["columns"]] == ["backlog", "todo", "doing", "review", "done"]
+        assert json.loads((tmp_path / "board.json").read_text(encoding="utf-8")) == legacy_board
         assert not (tmp_path / "kanban" / "board.json").exists()
     finally:
         os.environ.pop("KANBAN_CREDENTIAL", None)
@@ -474,9 +476,10 @@ def test_oversized_json_body_rejected(tmp_path: Path) -> None:
                 b"POST /api/cards HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 2097152\r\n\r\n"
             )
-            reply = sock.recv(4096)
-        assert reply.startswith(b"HTTP/1.0 400") or reply.startswith(b"HTTP/1.1 400")
-        assert b"too large" in reply
+            with http.client.HTTPResponse(sock) as reply:
+                reply.begin()
+                assert reply.status == 400
+                assert "too large" in json.loads(reply.read())["error"]
     finally:
         _stop(server, thread)
         _restore_creds(*saved)

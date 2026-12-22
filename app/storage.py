@@ -351,8 +351,9 @@ class BoardStore:
 
     def _normalized(self, board: dict[str, Any]) -> dict[str, Any]:
         columns = board.get("columns") or DEFAULT_COLUMNS
-        if tuple(column.get("id") if isinstance(column, dict) else None for column in columns) != COLUMN_IDS:
-            raise ValueError("Board must use the five fixed columns in order")
+        stored_ids = tuple(column.get("id") if isinstance(column, dict) else None for column in columns)
+        if stored_ids != tuple(column_id for column_id in COLUMN_IDS if column_id in stored_ids):
+            raise ValueError("Board must use supported columns in order")
         columns = [column.copy() for column in DEFAULT_COLUMNS]
         cards = []
         now = int(time.time())
