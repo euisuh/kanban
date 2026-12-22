@@ -52,7 +52,7 @@ def test_board_workflow(running_board):
         page.evaluate("""
             window.addEventListener('pointerdown', event => {
               window.dragPointerId = event.pointerId;
-            });
+            }, {capture: true});
         """)
         moves = []
         page.on("request", lambda req: moves.append(req) if req.url.endswith("/api/board/move") else None)
