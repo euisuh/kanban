@@ -18,4 +18,6 @@ USER kanban
 
 EXPOSE 8080
 
+HEALTHCHECK CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['KANBAN_PORT'] + '/healthz', timeout=3).close()"
+
 CMD ["python", "-m", "app.server"]

@@ -1,13 +1,15 @@
 services:
   data-init:
-    build: .
+    image: ${KANBAN_IMAGE:-ghcr.io/euisuh/kanban:latest}
+    # build: .
     user: "0:0"
     command: ["chown", "kanban:kanban", "/data"]
     volumes:
       - ./data:/data
 
   kanban:
-    build: .
+    image: ${KANBAN_IMAGE:-ghcr.io/euisuh/kanban:latest}
+    # build: .
     depends_on:
       data-init:
         condition: service_completed_successfully
@@ -18,7 +20,8 @@ services:
     volumes:
       - ./data:/data
     env_file:
-      - ${KANBAN_ENV_FILE:-.env}
+      - path: ${KANBAN_ENV_FILE:-.env}
+        required: false
     environment:
       KANBAN_DATA_ROOT: /data
       KANBAN_DATA: /data/board.json

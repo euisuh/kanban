@@ -36,7 +36,7 @@
           <div class="qa-preview hidden" id="qa-preview" aria-live="polite"></div>
         </div>
 
-        <button class="icon-btn" id="bg-toggle" type="button" title="Board background" aria-label="Board background">
+        <button class="icon-btn" id="bg-toggle" type="button" title="Board settings" aria-label="Board settings">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="4" width="14" height="12" rx="2"/>
             <circle cx="7.5" cy="8.5" r="1.5"/>
@@ -133,7 +133,7 @@
     </div>
 
     <!-- Background panel -->
-    <div class="overlay" id="bg-overlay" hidden role="dialog" aria-modal="true" aria-label="Board background">
+    <div class="overlay" id="bg-overlay" hidden role="dialog" aria-modal="true" aria-label="Board settings">
       <div class="sheet narrow" id="bg-sheet">
         <div class="sheet-head">
           <svg style="width:18px;height:18px;color:var(--accent)" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -141,7 +141,7 @@
             <circle cx="7.5" cy="8.5" r="1.5"/>
             <path d="m4 14 4-3.5 4 3 3-2.5 3 2.5"/>
           </svg>
-          <span class="ttl">Board background</span>
+          <span class="ttl">Board settings</span>
           <span class="grow" style="flex:1"></span>
           <button class="icon-btn" id="bg-close" type="button" style="width:32px;height:32px" aria-label="Close">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -157,6 +157,11 @@
           <button class="btn ghost" id="bg-cancel" type="button">Cancel</button>
           <button class="btn primary" id="bg-apply" type="button">Apply</button>
         </div>
+        <div class="sheet-foot">
+          <a class="btn ghost" href="api/board/export">Export JSON</a>
+          <button class="btn ghost" id="board-import" type="button">Import JSON</button>
+        </div>
+        <input type="file" id="board-import-file" accept=".json,application/json" hidden>
         <input class="sr-file" type="file" id="bg-file-input" accept="image/jpeg,image/png,image/webp,image/gif" />
       </div>
     </div>

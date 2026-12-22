@@ -400,6 +400,7 @@ body.dragging-active * { user-select: none !important; -webkit-user-select: none
   padding: 8px 15px; border-radius: 9px; border: 0; transition: .15s;
   display: inline-flex; align-items: center; gap: 7px;
 }
+a.btn { text-decoration: none; }
 .btn.primary { background: var(--accent); color: #fff; }
 .btn.primary:hover { filter: brightness(1.06); }
 .btn.ghost {

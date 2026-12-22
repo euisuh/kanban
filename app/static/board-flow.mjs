@@ -41,11 +41,18 @@ export function deliveryForecast(board, now = Date.now() / 1000, random = Math.r
   let met = 0;
   let evaluated = 0;
   for (let age = 7; age <= 56; age += 7) {
-    const predicted = deliveryDays(daily.slice(age, age + LOOKBACK), active, random);
+    const checkpoint = now - age * DAY;
+    const historicalWip = board.cards.filter(({ column, createdAt, completedAt }) =>
+      (ACTIVE_STAGES.includes(column) || (column === "done" && Number.isFinite(completedAt))) &&
+      Number.isFinite(createdAt) && createdAt <= checkpoint &&
+      !(completedAt <= checkpoint)
+    ).length;
+    if (!historicalWip) continue;
+    const predicted = deliveryDays(daily.slice(age, age + LOOKBACK), historicalWip, random);
     if (predicted === null || predicted > age) continue;
     evaluated++;
     const actual = daily.slice(age - predicted, age).reduce((sum, count) => sum + count, 0);
-    if (actual >= active) met++;
+    if (actual >= historicalWip) met++;
   }
   const estimate = Number.isFinite(days)
     ? `85% of simulations clear active work within ${days} ${days === 1 ? "day" : "days"}.`
@@ -70,8 +77,6 @@ export function flowSummary(board, now = Date.now() / 1000) {
   const baseline = `${active} active · ${completed} completed in the past 28 days.`;
   if (!active) return baseline;
   const workload = ` Most active cards in ${crowded.join(", ")} (${busiest}${crowded.length > 1 ? " each" : ""}).`;
-  const forecast = completed >= 3
-    ? ` About ${Math.ceil(active * 28 / completed)} days to clear active work at this pace, assuming no new work.`
-    : " At least 3 recorded completions are needed for an estimate.";
+  const forecast = completed < 3 ? " At least 3 recorded completions are needed for an estimate." : "";
   return baseline + workload + forecast;
 }

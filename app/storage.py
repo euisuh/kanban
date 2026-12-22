@@ -62,6 +62,10 @@ class BoardQuotaError(ValueError):
     pass
 
 
+class CardNotFound(KeyError):
+    pass
+
+
 def _text(value: Any, field: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string")
@@ -148,6 +152,53 @@ class BoardStore:
             return board
 
     # Mutators hold the lock across load+save; RLock makes the inner load/save re-entrant.
+    def import_board(self, board: dict[str, Any]) -> dict[str, Any]:
+        columns, cards, settings = (board.get(key) for key in ("columns", "cards", "settings"))
+        if not isinstance(columns, list) or not columns or not isinstance(cards, list) or not isinstance(settings, dict):
+            raise ValueError("Backup requires columns, cards, and settings")
+        column_ids = set()
+        for column in columns:
+            if not isinstance(column, dict) or not all(
+                isinstance(column.get(key), str) and column[key] for key in ("id", "title")
+            ) or column["id"] in column_ids:
+                raise ValueError("Invalid or duplicate column in backup")
+            if "accent" in column and not isinstance(column["accent"], str):
+                raise ValueError("Invalid column accent in backup")
+            column_ids.add(column["id"])
+        if self.demo and len(cards) > DEMO_MAX_CARDS:
+            raise BoardQuotaError(f"Demo board exceeds its {DEMO_MAX_CARDS}-card limit")
+        card_ids = set()
+        for card in cards:
+            if not isinstance(card, dict):
+                raise ValueError("Invalid card in backup")
+            card_id = card.get("id")
+            if not isinstance(card_id, str) or not card_id or card_id in card_ids:
+                raise ValueError("Invalid or duplicate card ID in backup")
+            card_ids.add(card_id)
+            column = card.get("column")
+            if not isinstance(column, str) or column not in column_ids:
+                raise ValueError("Unknown card column in backup")
+            if not _text(card.get("title"), "title"):
+                raise ValueError("Card title is required")
+            _text(card.get("notes", ""), "notes")
+            _text(card.get("project", ""), "project")
+            _priority(card.get("priority", 4))
+            _sort_index(card.get("sortIndex", 0))
+            for field in ("createdAt", "updatedAt", "completedAt"):
+                if field in card and (type(card[field]) is not int or card[field] <= 0):
+                    raise ValueError(f"Invalid {field} in backup")
+        bg = settings.get("background")
+        if not isinstance(bg, dict) or not isinstance(bg.get("value"), str) or not _valid_background_value(
+            bg.get("type"), bg["value"]
+        ):
+            raise ValueError("Invalid background in backup")
+        scrim = bg.get("scrim", 30)
+        if type(scrim) not in (int, float) or not 0 <= scrim <= 80:
+            raise ValueError("Invalid background scrim in backup")
+        if bg.get("fit", "cover") not in ("cover", "contain", "center"):
+            raise ValueError("Invalid background fit in backup")
+        return self.save(board)
+
     def create_card(self, title: str, notes: str, column: str, project: str = "", priority: int = 4) -> dict[str, Any]:
         with self._lock:
             title = _text(title, "title")
@@ -293,7 +344,7 @@ class BoardStore:
             original = len(board["cards"])
             board["cards"] = [card for card in board["cards"] if card["id"] != card_id]
             if len(board["cards"]) == original:
-                raise KeyError(card_id)
+                raise CardNotFound(card_id)
             self.save(board)
 
     def _normalized(self, board: dict[str, Any]) -> dict[str, Any]:
@@ -336,7 +387,7 @@ class BoardStore:
         for card in board["cards"]:
             if card["id"] == card_id:
                 return card
-        raise KeyError(card_id)
+        raise CardNotFound(card_id)
 
     def _require_column(self, board: dict[str, Any], column: str) -> None:
         if column not in {item["id"] for item in board["columns"]}:
