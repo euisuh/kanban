@@ -90,12 +90,13 @@ def test_board_workflow(running_board):
         quick_add.fill("After backup")
         page.unroute("**/api/cards")
         quick_add.press("Enter")
-        expect(page.get_by_text("After backup", exact=True)).to_be_visible()
+        after_backup = page.locator(".card").get_by_text("After backup", exact=True)
+        expect(after_backup).to_be_visible()
         page.locator("#bg-toggle").click()
         page.once("dialog", lambda dialog: dialog.accept())
         page.locator("#board-import-file").set_input_files(download.value.path())
         expect(page.locator("#toast")).to_contain_text("Board imported")
-        expect(page.get_by_text("After backup", exact=True)).to_have_count(0)
+        expect(after_backup).to_have_count(0)
 
 
 def test_move_card_with_keyboard(running_board):
