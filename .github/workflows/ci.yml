@@ -40,7 +40,7 @@ jobs:
           trap 'docker compose down' EXIT
           docker compose up -d --pull never
           test "$(docker compose exec -T kanban id -u)" = 10001
-          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8097/api/board >/dev/null
+          curl --retry 10 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:8097/api/board >/dev/null
           curl --fail-with-body -sS -H 'Content-Type: application/json' \
             -d '{"title":"Compose smoke test"}' http://127.0.0.1:8097/api/cards
           docker compose exec -T kanban grep -q 'Compose smoke test' /data/board.json
@@ -51,7 +51,7 @@ jobs:
           run_board() {
             docker run -d --name kanban-volume-test -p 127.0.0.1:8098:8080 \
               -v "$volume:/data" -e KANBAN_CREDENTIALS=alice:test,bob:test kanban-ci
-            curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8098/healthz
+            curl --retry 10 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:8098/healthz
           }
           run_board
           curl -fsS -u alice:test -H 'Content-Type: application/json' \
