@@ -631,3 +631,16 @@ body.dragging-active * { user-select: none !important; -webkit-user-select: none
   .toast { left: 14px; right: 14px; transform: none; bottom: 16px; justify-content: space-between; }
 }
 @keyframes sheetUp { from { transform: translateY(100%); opacity: .6; } }
+
+.flow {
+  padding: 6px 16px;
+  font-size: 0.875rem;
+}
+
+.flow summary {
+  cursor: pointer;
+}
+
+.flow p {
+  margin: 6px 0;
+}

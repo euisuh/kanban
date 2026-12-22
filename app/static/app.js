@@ -1,3 +1,5 @@
+import { flowSummary, mountedPath } from "./board-flow.mjs";
+
 /* ============================================================
    Kanban — Triage design system, vanilla JS
    ============================================================ */
@@ -32,7 +34,7 @@ function projectColor(name) {
 // ── API ───────────────────────────────────────────────────────
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(mountedPath(path, document.baseURI), {
     headers: { "content-type": "application/json" },
     ...options,
   });
@@ -48,6 +50,7 @@ async function api(path, options = {}) {
 
 let board = { settings: { background: { type: "none", value: "", fit: "cover" } }, columns: [], cards: [] };
 let dragId = null;
+let movePending = false;
 let dropInfo = null;   // { colId, beforeId, index }
 let activeCardId = null;
 let toastTimer = null;
@@ -229,6 +232,7 @@ function render() {
   const anyFilter = projFilter.size || priFilter.size || searchQuery.trim();
   clearBtn.hidden = !anyFilter;
 
+  document.getElementById("flow-summary").textContent = flowSummary(board);
   boardEl.replaceChildren();
 
   for (const col of board.columns) {
@@ -405,7 +409,7 @@ async function onPointerUp() {
     justDraggedTimer = setTimeout(() => { justDragged = false; }, 320);
     if (info && info.beforeId !== d.id) {
       try { await moveCard(d.id, info.colId, info.beforeId); }
-      catch (err) { console.error(err); render(); }
+      catch (err) { showToast(err.message); render(); }
     } else {
       render();
     }
@@ -413,6 +417,7 @@ async function onPointerUp() {
 }
 
 function beginDrag(e, cardId, fromGrip) {
+  if (movePending) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   if (!fromGrip && e.pointerType !== "mouse") return; // touch must use the grip
   const cardEl = e.currentTarget.closest(".card");
@@ -455,21 +460,18 @@ async function deleteCard(id) {
 }
 
 async function moveCard(id, colId, beforeId) {
-  if (beforeId === id) return;
-  const card = board.cards.find((c) => c.id === id);
-  if (!card) return;
-
-  const ordered = allCardsFor(colId).filter((c) => c.id !== id);
-  const insertAt = beforeId ? ordered.findIndex((c) => c.id === beforeId) : -1;
-  card.column = colId;
-  ordered.splice(insertAt >= 0 ? insertAt : ordered.length, 0, card);
-  ordered.forEach((c, i) => { c.sortIndex = i; });
-  render();
-
-  await Promise.all(ordered.map((c) =>
-    updateCard(c.id, { column: c.column, sortIndex: c.sortIndex }, false)
-  ));
-  render();
+  movePending = true;
+  try {
+    const changed = await api("/api/board/move", {
+      method: "PATCH",
+      body: JSON.stringify({ id, column: colId, beforeId }),
+    });
+    const positions = new Map(changed.map((card) => [card.id, card]));
+    board.cards = board.cards.map((card) => ({ ...card, ...positions.get(card.id) }));
+    render();
+  } finally {
+    movePending = false;
+  }
 }
 
 // ── Toast ─────────────────────────────────────────────────────
@@ -659,7 +661,8 @@ function applyBg(settings) {
   }
 
   let css = "";
-  if (type === "url" || type === "upload") css = `url("${cssUrl(value)}")`;
+  if (type === "upload") css = `url("${cssUrl(mountedPath(value, document.baseURI))}")`;
+  else if (type === "url") css = `url("${cssUrl(value)}")`;
   else if (type === "preset") {
     const preset = BG_PRESETS.find((p) => p.id === value);
     if (preset) css = preset.css;
@@ -842,7 +845,7 @@ async function applyBgPanel() {
       const ext  = blob.type === "image/png" ? ".png" : blob.type === "image/gif" ? ".gif" : ".jpg";
       const fd = new FormData();
       fd.append("file", blob, "background" + ext);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await fetch(mountedPath("/api/upload", document.baseURI), { method: "POST", body: fd });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || "Server rejected upload");

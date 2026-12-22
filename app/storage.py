@@ -153,6 +153,8 @@ class BoardStore:
                 "createdAt": now,
                 "updatedAt": now,
             }
+            if column == "done":
+                card["completedAt"] = now
             board["cards"].append(card)
             self.save(board)
             return card
@@ -173,15 +175,66 @@ class BoardStore:
                 card["project"] = _text(patch["project"], "project")
             if "priority" in patch:
                 card["priority"] = _priority(patch["priority"])
+            now = int(time.time())
             if "column" in patch:
                 column = str(patch["column"])
                 self._require_column(board, column)
-                card["column"] = column
+                self._set_column(card, column, now)
             if "sortIndex" in patch:
                 card["sortIndex"] = _sort_index(patch["sortIndex"])
-            card["updatedAt"] = int(time.time())
+            card["updatedAt"] = now
             self.save(board)
             return card
+
+    def move_card(self, move: dict[str, Any]) -> list[dict[str, Any]]:
+        card_id, column, before_id = (move.get(key) for key in ("id", "column", "beforeId"))
+        if not isinstance(card_id, str) or not isinstance(column, str):
+            raise ValueError("Card id and column are required")
+        if before_id is not None and (not isinstance(before_id, str) or before_id == card_id):
+            raise ValueError("Invalid destination card")
+
+        with self._lock:
+            board = self.load()
+            self._require_column(board, column)
+            card = self._find_card(board, card_id)
+            ordered = sorted(
+                (item for item in board["cards"] if item["column"] == column and item is not card),
+                key=lambda item: (item["sortIndex"], item["createdAt"]),
+            )
+            index = len(ordered)
+            if before_id is not None:
+                for index, item in enumerate(ordered):
+                    if item["id"] == before_id:
+                        break
+                else:
+                    raise ValueError("Destination card is no longer in this column")
+            ordered.insert(index, card)
+            now = int(time.time())
+            changed = []
+            for sort_index, item in enumerate(ordered):
+                if item["column"] == column and item["sortIndex"] == sort_index:
+                    continue
+                self._set_column(item, column, now)
+                item["sortIndex"] = sort_index
+                if item is card:
+                    item["updatedAt"] = now
+                changed.append({
+                    "id": item["id"], "column": column, "sortIndex": sort_index,
+                    "updatedAt": item["updatedAt"], "completedAt": item.get("completedAt"),
+                })
+            if changed:
+                self.save(board)
+            return changed
+
+    @staticmethod
+    def _set_column(card: dict[str, Any], column: str, now: int) -> None:
+        if card["column"] == column:
+            return
+        card["column"] = column
+        if column == "done":
+            card["completedAt"] = now
+        else:
+            card.pop("completedAt", None)
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -245,6 +298,9 @@ class BoardStore:
             }
             if card["column"] not in column_ids:
                 card["column"] = columns[0]["id"]
+            completed_at = raw.get("completedAt")
+            if card["column"] == "done" and type(completed_at) is int and completed_at > 0:
+                card["completedAt"] = completed_at
             cards.append(card)
         bg_raw = (board.get("settings") or {}).get("background") or {}
         bg_type = bg_raw.get("type", "none") if bg_raw.get("type") in ("none", "url", "upload", "preset") else "none"

@@ -106,3 +106,31 @@ def test_update_settings_rejects_unsafe_background_urls(tmp_path: Path) -> None:
         store.update_settings({"background": {"type": "url", "value": "/uploads/abcdef123456.png", "fit": "cover"}})
     with pytest.raises(ValueError):
         store.update_settings({"background": {"type": "upload", "value": "/uploads/not-hex.png", "fit": "cover"}})
+
+
+def test_move_reorders_in_one_save_and_rejects_stale_anchor(tmp_path, monkeypatch):
+    store = BoardStore(tmp_path / "board.json")
+    first = store.create_card("First", "", "done")
+    second = store.create_card("Second", "", "done")
+    original = store.path.read_bytes()
+    with pytest.raises(ValueError, match="no longer in this column"):
+        store.move_card({"id": "welcome", "column": "done", "beforeId": "missing"})
+    assert store.path.read_bytes() == original
+
+    writes = []
+    save = store.save
+
+    def record_save(board):
+        writes.append(board)
+        return save(board)
+
+    monkeypatch.setattr(store, "save", record_save)
+    positions = store.move_card({"id": "welcome", "column": "done", "beforeId": first["id"]})
+    assert len(writes) == 1
+    assert [(card["id"], card["sortIndex"]) for card in positions] == [
+        ("welcome", 0), (first["id"], 1), (second["id"], 2),
+    ]
+    cards = store.load()["cards"]
+    assert cards[0]["completedAt"] > 0
+    assert cards[1]["completedAt"] == first["completedAt"]
+    assert "completedAt" not in store.update_card("welcome", {"column": "doing"})

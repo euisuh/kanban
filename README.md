@@ -11,6 +11,7 @@ The server is **Python standard library only** — `http.server`, no Flask, no D
 ## Features
 
 - **Drag and drop** — move cards between columns with mouse or touch
+- **Workflow insights** — see active work by busiest stage and a rough forecast based on recent completions, calculated in your browser
 - **Quick-add** — add tasks from the top bar with inline syntax: `Fix login bug @Auth p1 | happens on Safari`
 - **Filters** — search cards by text, filter by project tag or priority
 - **Card detail** — click any card to edit title, notes, project, and priority; auto-saves
@@ -54,7 +55,7 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 
 - **`app/server.py`** — one `BaseHTTPRequestHandler`. It routes a handful of JSON endpoints, serves the static files, handles HTTP Basic Auth, and validates multipart image uploads (MIME allowlist, magic-byte check, 10 MB cap). Card text is rendered with `textContent` or HTML-escaped, and JSON and static responses carry `X-Content-Type-Options: nosniff`.
 - **`app/storage.py`** — `BoardStore` owns the JSON file. Every write goes to a temp file in the same directory, is fsynced, then `os.replace`d over `board.json`, so an interrupted save cannot leave a truncated board behind. Each mutation holds an `RLock` across its load and save, so concurrent requests handled by the threading server do not lose each other's changes (covered by `tests/test_concurrency.py`). The lock is per process: run one server process per data directory. If `board.json` is not valid JSON the server answers 500 and leaves the file untouched.
-- **Per-user routing** — when auth is enabled, the authenticated username selects `data/<username>/board.json`. Resolved paths are checked against the data root, so a crafted username cannot escape it. Without auth, everything falls back to a single `KANBAN_DATA` file.
+- **Per-user routing** — with multi-user auth, the authenticated username selects `data/<username>/board.json`. A single private credential keeps the legacy board file. Resolved paths are checked against the data root, so a crafted username cannot escape it. Without auth, everything falls back to a single `KANBAN_DATA` file.
 
 ### HTTP API
 
@@ -64,14 +65,19 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | `POST` | `/api/cards` | Create a card |
 | `PATCH` | `/api/cards/<id>` | Update title, notes, project, priority, column, order |
 | `DELETE` | `/api/cards/<id>` | Delete a card |
+| `PATCH` | `/api/board/move` | Move a card and reorder its destination in one write |
 | `PATCH` | `/api/board/settings` | Update settings (background type/value/fit) |
 | `POST` | `/api/upload` | Upload a background image (multipart) |
 
-Errors are JSON `{"error": "..."}`: `400` for invalid input, `404` for an unknown card id, `413` for an upload over 10 MB, `500` for a server-side failure such as an unreadable board file. Input limits: title 200 characters, notes 10,000, project 64, JSON request body 1 MB; `title`, `notes`, and `project` must be strings.
+For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a destination card ID to insert before it, or `null` to append. The response contains position updates for cards changed in that write. A stale destination card rejects the entire move.
+
+Send `Content-Type: application/json` for card and board bodies, and multipart form data for uploads. Browser writes must come from the board's origin. CLI requests may omit `Origin`.
+
+Errors are JSON `{"error": "..."}`: `400` for invalid input, `403` for a cross-origin write, `404` for an unknown card id, `413` for an upload over 10 MB or over quota, `500` for a server-side failure such as an unreadable board file. Input limits: title 200 characters, notes 10,000, project 64, JSON request body 1 MB; `title`, `notes`, and `project` must be strings.
 
 ```bash
-curl -X POST localhost:8080/api/cards -d '{"title":"Fix login bug","project":"Auth","priority":1,"column":"todo"}'
-curl -X PATCH localhost:8080/api/cards/<id> -d '{"column":"doing"}'
+curl -X POST -H 'Content-Type: application/json' localhost:8080/api/cards -d '{"title":"Fix login bug","project":"Auth","priority":1,"column":"todo"}'
+curl -X PATCH -H 'Content-Type: application/json' localhost:8080/api/cards/CARD_ID -d '{"column":"doing"}'
 ```
 
 ## Quick start
@@ -104,18 +110,23 @@ Set options in `.env` (Docker) or the environment (local):
 | --- | --- | --- |
 | `KANBAN_CREDENTIAL` | — | `username:password` to protect the board. Omit to run without auth. |
 | `KANBAN_CREDENTIALS` | — | Comma-separated `user:pass` pairs for multiple users, each with their own board. |
-| `KANBAN_DEMO_CREDENTIAL` | — | Optional extra login (e.g. `demo:demo`) that gets its own separate board — useful for sharing a demo at a public URL. |
+| `KANBAN_DEMO_CREDENTIAL` | — | Explicitly opt in with `username:password`. Use a distinct username and a nonempty password. |
 | `KANBAN_HOST` | `127.0.0.1` | Bind address (the Docker image sets `0.0.0.0`). |
 | `KANBAN_PORT` | `8080` | Bind port. |
 | `KANBAN_DATA_ROOT` | `data` | Root directory for per-user board files. |
-| `KANBAN_DATA` | `data/board.json` | Board file used when auth is disabled. |
-| `KANBAN_UPLOADS` | `app/static/uploads` | Where uploaded background images are written. |
+| `KANBAN_DATA` | `data/board.json` | Board file used without auth or with one private credential. |
+| `KANBAN_UPLOADS` | `data/.uploads` | Upload root outside the application static files. Compose uses `/data/.uploads`. |
 | `KANBAN_BASE_PATH` | — | Serve the board under a sub-path (e.g. `/kanban`) behind a reverse proxy. |
-| `KANBAN_DEMO_BASE_PATH` | — | Sub-path that auto-logs in as the demo user. |
+| `KANBAN_DEMO_BASE_PATH` | — | Sub-path that exposes the demo board publicly. Requires an explicit demo credential and a different path from the private mount. |
+| `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
+
+For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
+
+Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 100 files or 100 MiB per board. Authenticated uploads are stored under `KANBAN_UPLOADS/.users/<username>/`. For upgrades, re-upload older backgrounds or copy only files with known ownership into the appropriate owner directory. With auth disabled, the single board stores its files directly in the configured upload root.
 
 ## Data
 
-Board state is stored in `./data/board.json` (or `./data/<username>/board.json` when auth is on). Back this file up to preserve your board.
+Back up `./data/board.json` or the per-user board files under `./data/<username>/`, along with the upload root, to preserve your board and uploaded backgrounds.
 
 ```bash
 cp data/board.json ~/kanban-backup.json
@@ -127,7 +138,7 @@ cp data/board.json ~/kanban-backup.json
 app/
   server.py      # HTTP routing, auth, uploads, static file serving
   storage.py     # BoardStore — atomic JSON reads/writes, validation
-  static/        # index.html, app.js, styles.css, uploads/
+  static/        # index.html, app.js, board-flow.mjs, styles.css
 tests/
   test_server.py     # endpoint, auth, upload, and path-safety tests
   test_storage.py    # board normalisation and atomic-write tests
@@ -141,13 +152,18 @@ Dockerfile       # python:3.12-slim, non-root user
 
 ```bash
 python -m pytest
+node --test tests/board-flow.test.mjs
 ```
 
-No dependencies beyond `pytest`. CI runs the suite plus a smoke test that boots the server and fetches `/api/board`.
+The Python tests require `pytest` and permission to bind localhost. The frontend tests use Node’s built-in test runner. CI runs the suites and a server boot smoke test.
 
 ## Nginx (optional)
 
 A sample TLS reverse proxy config is at [`nginx/kanban.conf.example`](nginx/kanban.conf.example).
+
+## Workflow insights
+
+Open **Workflow insights** above the board. It counts cards in To Do, In Progress, and In Review, including cards hidden by filters. The busiest stage shows where cards are accumulating. Once at least three current Done cards have a recorded completion within 28 days, the board estimates how long the active work would take to clear at that pace. The estimate assumes no new work and similar throughput. Reopening or deleting a card removes it from the count. Completion dates start recording after upgrade, so existing Done cards enter the calculation when completed again. The browser computes these figures from the board data it already has.
 
 ## Limitations
 

@@ -9,13 +9,20 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from app import server as server_module
 from app.server import KanbanHandler
-from app.storage import BoardStore
 
 
 class HandlerForTest(KanbanHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         return
+
+
+@pytest.fixture(autouse=True)
+def isolate_uploads(tmp_path, monkeypatch):
+    monkeypatch.setenv("KANBAN_UPLOADS", str(tmp_path / "uploads"))
 
 
 def _clear_creds() -> tuple[str | None, str | None, str | None]:
@@ -77,6 +84,7 @@ def _stop(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
     HandlerForTest.data_root = None
     server.shutdown()
     thread.join(timeout=2)
+    server.server_close()
 
 
 def test_card_api_lifecycle(tmp_path: Path) -> None:
@@ -504,3 +512,137 @@ def test_corrupt_board_returns_500_and_is_left_alone(tmp_path: Path) -> None:
     finally:
         _stop(server, thread)
         _restore_creds(*saved)
+
+
+@pytest.mark.parametrize("demo", ["", "broken", "demo:", "owner:another", "OWNER:other"])
+def test_invalid_demo_config_stops_startup(monkeypatch, demo):
+    monkeypatch.setenv("KANBAN_CREDENTIAL", "owner:password")
+    monkeypatch.delenv("KANBAN_CREDENTIALS", raising=False)
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", demo)
+    with pytest.raises(SystemExit, match="[Dd]emo"):
+        server_module.main()
+
+
+@pytest.fixture
+def running_board(tmp_path, monkeypatch):
+    for key in ("CREDENTIAL", "CREDENTIALS", "DEMO_CREDENTIAL", "BASE_PATH", "DEMO_BASE_PATH", "ORIGIN"):
+        monkeypatch.delenv("KANBAN_" + key, raising=False)
+    server, thread, port = _start(tmp_path)
+    try:
+        yield port
+    finally:
+        _stop(server, thread)
+
+
+def test_demo_mount_redirects_and_keeps_the_private_board_separate(running_board, monkeypatch):
+    port = running_board
+    monkeypatch.setenv("KANBAN_BASE_PATH", "/kanban")
+    monkeypatch.setenv("KANBAN_CREDENTIAL", "owner:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/kanban/demo")
+    assert request(port, "GET", "/kanban/demo/api/board")[0] == 503
+
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    conn.request("HEAD", "/kanban/demo")
+    res = conn.getresponse()
+    assert (res.status, res.getheader("location")) == (308, "/kanban/demo/")
+    res.read()
+    conn.request("GET", "/kanban/demo/board-flow.mjs")
+    res = conn.getresponse()
+    assert res.status == 200
+    assert res.getheader("content-type") in ("text/javascript", "application/javascript")
+    res.read()
+    conn.close()
+    assert request(port, "POST", "/kanban/demo/api/cards", {"title": "Demo only"})[0] == 201
+    assert request(port, "GET", "/kanban/api/board")[0] == 401
+    auth = "Basic " + base64.b64encode(b"owner:password").decode()
+    assert all(card["title"] != "Demo only" for card in request(port, "GET", "/api/board", auth=auth)[1]["cards"])
+
+
+def raw_request(port, method, path, headers, body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+def upload_request(port, path="/api/upload", **headers):
+    body = (
+        b"--img\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.png\"\r\n"
+        b"Content-Type: image/png\r\n\r\n" + _png_bytes() + b"\r\n--img--\r\n"
+    )
+    return raw_request(port, "POST", path, {"Content-Type": "multipart/form-data; boundary=img", **headers}, body)
+
+
+def test_uploads_are_owned_and_cannot_serve_boards(running_board, monkeypatch):
+    port = running_board
+    monkeypatch.setenv("KANBAN_CREDENTIALS", "uploads:owner,bob:password")
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    owner = {"Authorization": "Basic " + base64.b64encode(b"uploads:owner").decode()}
+    bob = {"Authorization": "Basic " + base64.b64encode(b"bob:password").decode()}
+    assert raw_request(port, "GET", "/api/board", owner)[0] == 200
+    status, data = upload_request(port, **owner)
+    assert status == 201
+    path = json.loads(data)["path"]
+    assert raw_request(port, "GET", path, owner) == (200, _png_bytes())
+    assert raw_request(port, "GET", path, bob)[0] == 404
+    assert raw_request(port, "HEAD", "/demo" + path, {})[0] == 404
+    assert raw_request(port, "GET", "/uploads/board.json", bob)[0] == 404
+    status, data = upload_request(port, "/demo/api/upload")
+    assert status == 201
+    demo_image = json.loads(data)["path"]
+    assert raw_request(port, "GET", "/demo" + demo_image, {}) == (200, _png_bytes())
+    assert raw_request(port, "GET", demo_image, owner)[0] == 404
+
+
+@pytest.mark.parametrize("length", ["-1", "0", "banana"])
+def test_upload_rejects_invalid_lengths_before_reading(running_board, length):
+    assert raw_request(running_board, "POST", "/api/upload", {
+        "Content-Type": "multipart/form-data; boundary=img", "Content-Length": length,
+    })[0] == 400
+
+
+@pytest.mark.parametrize("limit", ["MAX_UPLOAD_FILES", "MAX_UPLOAD_STORAGE_BYTES"])
+def test_upload_quota(running_board, monkeypatch, limit):
+    monkeypatch.setattr(server_module, limit, 1 if limit == "MAX_UPLOAD_FILES" else len(_png_bytes()))
+    assert upload_request(running_board)[0] == 201
+    assert upload_request(running_board)[0] == 413
+
+
+def test_incomplete_upload_times_out(running_board, monkeypatch):
+    monkeypatch.setattr(server_module, "REQUEST_TIMEOUT", 0.15)
+    with pytest.raises(http.client.RemoteDisconnected):
+        raw_request(running_board, "POST", "/api/upload", {
+            "Content-Type": "multipart/form-data; boundary=img", "Content-Length": "100",
+        }, b"x")
+
+
+def test_writes_require_same_origin_and_json(running_board, monkeypatch):
+    port = running_board
+    monkeypatch.setenv("KANBAN_ORIGIN", "https://board.example")
+    origin = {"Origin": "https://board.example"}
+    assert raw_request(port, "POST", "/api/cards", origin | {"Content-Type": "text/plain"},
+                       b'{"title":"wrong type"}')[0] == 400
+    assert raw_request(port, "POST", "/api/cards", {
+        "Origin": "https://another.example", "Content-Type": "application/json",
+    }, b'{"title":"wrong origin"}')[0] == 403
+    assert upload_request(port, Origin="null")[0] == 403
+    assert raw_request(port, "DELETE", "/api/cards/welcome", {"Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert raw_request(port, "POST", "/api/cards", origin | {"Content-Type": "application/json"},
+                       b'{"title":"accepted"}')[0] == 201
+    assert raw_request(port, "DELETE", "/api/cards/welcome", origin)[0] == 204
+
+
+def test_move_api_returns_positions(running_board):
+    port = running_board
+    first = request(port, "POST", "/api/cards", {"title": "First", "column": "doing"})[1]
+    move = {"id": "welcome", "column": "doing", "beforeId": first["id"]}
+    status, positions = request(port, "PATCH", "/api/board/move", move)
+    assert status == 200
+    assert [(card["id"], card["sortIndex"]) for card in positions] == [("welcome", 0), (first["id"], 1)]
+    assert request(port, "PATCH", "/api/board/move", {**move, "beforeId": "missing"})[0] == 400

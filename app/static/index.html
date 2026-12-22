@@ -71,6 +71,11 @@
         <button class="clear-filter" id="clear-filters" type="button" hidden>Clear</button>
       </div>
 
+      <details class="flow">
+        <summary>Workflow insights</summary>
+        <p id="flow-summary"></p>
+      </details>
+
       <!-- Board -->
       <div class="board-scroll">
         <div class="board" id="board" aria-label="Kanban board"></div>
@@ -191,6 +196,6 @@
       </div>
     </template>
 
-    <script src="app.js" defer></script>
+    <script src="app.js" type="module"></script>
   </body>
 </html>
