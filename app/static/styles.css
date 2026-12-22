@@ -345,6 +345,7 @@ body.dragging-active * { user-select: none !important; -webkit-user-select: none
 
 .card-top { display: flex; align-items: flex-start; gap: 9px; }
 .card .title {
+  background: none; border: 0; padding: 0; text-align: left; cursor: pointer; min-width: 0;
   font-size: var(--title-size); font-weight: 550; line-height: 1.34;
   letter-spacing: -0.01em; flex: 1; color: var(--ink);
 }
@@ -458,33 +459,19 @@ a.btn { text-decoration: none; }
 }
 .sheet-foot .grow { flex: 1; }
 
-/* status display (read-only) in modal header */
-.status-readonly {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 12px; font-weight: 600;
-  padding: 5px 11px 5px 9px; border-radius: 999px;
-  background: color-mix(in srgb, var(--st-color) 13%, transparent);
-  color: color-mix(in srgb, var(--st-color) 72%, var(--ink));
-  border: 1px solid color-mix(in srgb, var(--st-color) 26%, transparent);
-}
-:root[data-theme="dark"] .status-readonly {
-  color: color-mix(in srgb, var(--st-color) 58%, white);
-}
-.status-readonly .sdot { width: 7px; height: 7px; border-radius: 50%; background: var(--st-color); }
-
 /* fields */
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field > label {
   font-family: var(--font-mono); font-size: 10px; letter-spacing: .05em;
   text-transform: uppercase; color: var(--ink-faint);
 }
-.field input[type="text"], .field textarea {
+.field input[type="text"], .field textarea, .field select {
   font: inherit; font-size: 14px; color: var(--ink);
   background: var(--field-bg); border: 1px solid var(--hair-strong);
   border-radius: 10px; padding: 10px 12px; outline: none; width: 100%;
 }
 .field textarea { resize: vertical; min-height: 76px; line-height: 1.5; }
-.field input:focus, .field textarea:focus {
+.field input:focus, .field textarea:focus, .field select:focus {
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 13%, transparent);
 }
@@ -627,7 +614,7 @@ a.btn { text-decoration: none; }
   }
   .sheet-body { gap: 18px; }
   .row2 { grid-template-columns: 1fr; gap: 16px; }
-  .field input[type="text"], .field textarea { font-size: 16px; }
+  .field input[type="text"], .field textarea, .field select { font-size: 16px; }
 
   .toast { left: 14px; right: 14px; transform: none; bottom: 16px; justify-content: space-between; }
 }

@@ -91,7 +91,6 @@
       <div class="sheet" id="modal-sheet">
         <div class="sheet-head">
           <span class="ttl">Edit card</span>
-          <span class="status-readonly" id="modal-status-badge"></span>
           <button class="icon-btn" id="modal-close" type="button" style="width:32px;height:32px" aria-label="Close">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
               <path d="m5 5 10 10M15 5 5 15"/>
@@ -101,6 +100,10 @@
         <div class="sheet-body">
           <div class="field">
             <input class="modal-title-input" type="text" id="modal-title" placeholder="Card title" />
+          </div>
+          <div class="field">
+            <label for="modal-column">Status</label>
+            <select id="modal-column"></select>
           </div>
           <div class="field">
             <label for="modal-notes">Note</label>
@@ -116,7 +119,6 @@
               <div class="choose" id="modal-pri-choose"></div>
             </div>
           </div>
-          <div class="hint">Status is set by dragging the card between columns.</div>
         </div>
         <div class="sheet-foot">
           <button class="btn danger" id="modal-delete" type="button">
@@ -181,7 +183,7 @@
 
     <template id="card-template">
       <div class="card">
-        <button class="card-grip" type="button" aria-label="Drag to move">
+        <button class="card-grip" type="button" aria-label="Drag to move" tabindex="-1">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="8" cy="5" r="1.3"/><circle cx="8" cy="10" r="1.3"/><circle cx="8" cy="15" r="1.3"/>
             <circle cx="12" cy="5" r="1.3"/><circle cx="12" cy="10" r="1.3"/><circle cx="12" cy="15" r="1.3"/>
@@ -189,7 +191,7 @@
         </button>
         <div class="card-main">
           <div class="card-top">
-            <div class="title"></div>
+            <button class="title" type="button"></button>
             <span class="status-pill"><i class="sdot"></i><span class="sname"></span></span>
           </div>
           <div class="desc"></div>

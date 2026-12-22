@@ -790,3 +790,62 @@ def test_cli_add_and_export(running_board):
     assert "## Backlog" in markdown
     assert r"- [ ] Fix \*login\* · Auth · P1" in markdown
     assert "  Safari" in markdown
+
+
+@pytest.mark.parametrize("invalid_columns", ["missing", "renamed", "reordered"])
+def test_import_rejects_unsupported_columns(running_board, invalid_columns):
+    _, backup = request(running_board, "GET", "/api/board")
+    columns = [column.copy() for column in backup["columns"]]
+    if invalid_columns == "missing":
+        columns.pop()
+    elif invalid_columns == "renamed":
+        columns[-1]["id"] = "finished"
+    else:
+        columns.reverse()
+    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns})[0] == 400
+    assert request(running_board, "GET", "/api/board") == (200, backup)
+
+
+def test_import_restores_builtin_column_metadata(running_board):
+    _, backup = request(running_board, "GET", "/api/board")
+    columns = [dict(column, title="Custom", accent="red", extra=float("nan")) for column in backup["columns"]]
+    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns}) == (200, backup)
+    assert request(running_board, "GET", "/api/board") == (200, backup)
+
+
+def test_patch_column_appends_without_changing_explicit_order(running_board):
+    _, first = request(running_board, "POST", "/api/cards", {"title": "First", "column": "done"})
+    path = "/api/cards/welcome"
+    status, moved = request(running_board, "PATCH", path, {"column": "done"})
+    assert status == 200
+    assert moved["sortIndex"] == first["sortIndex"] + 1
+    assert moved["completedAt"] > 0
+    status, reordered = request(running_board, "PATCH", path, {"column": "todo", "sortIndex": 42})
+    assert status == 200
+    assert reordered["sortIndex"] == 42
+    assert "completedAt" not in reordered
+
+
+def test_cli_import_markdown(running_board, tmp_path):
+    import subprocess
+    import sys
+
+    source = tmp_path / "tasks.md"
+    cmd = [sys.executable, "-m", "app.cli", "--url", f"http://127.0.0.1:{running_board}",
+           "import", "--from", "markdown", str(source)]
+    source.write_text("- [ ] Open task\n- [x] " + "x" * 201, encoding="utf-8")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "tasks.md:2:" in result.stderr
+    _, board = request(running_board, "GET", "/api/board")
+    assert [card["id"] for card in board["cards"]] == ["welcome"]
+
+    source.write_text(
+        "# Tasks\n- [ ] Open task\n* [X] Finished task\n- Ordinary bullet\n~~~md\n- [x] Example\n~~~\n",
+        encoding="utf-8",
+    )
+    assert subprocess.check_output(cmd, text=True).strip() == "Imported 2 cards"
+    _, board = request(running_board, "GET", "/api/board")
+    assert [(card["title"], card["column"]) for card in board["cards"][1:]] == [
+        ("Open task", "backlog"), ("Finished task", "done"),
+    ]

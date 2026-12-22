@@ -44,3 +44,31 @@ jobs:
           curl --fail-with-body -sS -H 'Content-Type: application/json' \
             -d '{"title":"Compose smoke test"}' http://127.0.0.1:8097/api/cards
           docker compose exec -T kanban grep -q 'Compose smoke test' /data/board.json
+      - name: Check standalone volume survives container replacement
+        run: |
+          volume=$(docker volume create)
+          trap 'docker rm -f kanban-volume-test; docker volume rm "$volume"' EXIT
+          run_board() {
+            docker run -d --name kanban-volume-test -p 127.0.0.1:8098:8080 \
+              -v "$volume:/data" -e KANBAN_CREDENTIALS=alice:test,bob:test kanban-ci
+            curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8098/healthz
+          }
+          run_board
+          curl -fsS -u alice:test -H 'Content-Type: application/json' \
+            -d '{"title":"Persistent card"}' http://127.0.0.1:8098/api/cards
+          python -c 'import sys; sys.path.insert(0, "tests"); from test_server import _png_bytes; sys.stdout.buffer.write(_png_bytes())' > /tmp/background.png
+          image=$(curl -fsS -u alice:test -F 'file=@/tmp/background.png' http://127.0.0.1:8098/api/upload | jq -er .path)
+          docker rm -f kanban-volume-test
+          run_board
+          curl -fsS -u alice:test http://127.0.0.1:8098/api/board | jq -e '.cards[] | select(.title == "Persistent card")'
+          curl -fsS -u alice:test "http://127.0.0.1:8098$image" -o /tmp/restored.png
+          cmp /tmp/background.png /tmp/restored.png
+      - name: Save tested release image
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: docker save kanban-ci -o /tmp/kanban-image.tar
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: kanban-image
+          path: /tmp/kanban-image.tar
+          if-no-files-found: error

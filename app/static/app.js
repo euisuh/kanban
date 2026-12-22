@@ -95,24 +95,11 @@ function parseQuickAdd(raw) {
 
 // ── Filtering / sorting ───────────────────────────────────────
 
-function cardsFor(columnId) {
-  const q = searchQuery.trim().toLowerCase();
-  return board.cards
-    .filter((c) => c.column === columnId)
-    .filter((c) => !projFilter.size || projFilter.has(c.project || ""))
-    .filter((c) => !priFilter.size  || priFilter.has(c.priority))
-    .filter((c) => {
-      if (!q) return true;
-      return [c.title, c.notes, c.project]
-        .some((v) => String(v || "").toLowerCase().includes(q));
-    })
-    .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
-}
-
-function allCardsFor(columnId) {
-  return board.cards
-    .filter((c) => c.column === columnId)
-    .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
+function matchesFilters(card, query) {
+  return (!projFilter.size || projFilter.has(card.project || ""))
+    && (!priFilter.size || priFilter.has(card.priority))
+    && (!query || [card.title, card.notes, card.project]
+      .some((value) => String(value || "").toLowerCase().includes(query)));
 }
 
 // ── Render ────────────────────────────────────────────────────
@@ -219,7 +206,7 @@ function renderCard(card) {
 
   node.addEventListener("click", (e) => {
     if (e.target.closest(".card-grip")) return;
-    if (justDragged) return;
+    if (justDragged && e.detail) return;
     openModal(card.id);
   });
 
@@ -248,6 +235,10 @@ function render() {
   renderForecast();
   boardEl.replaceChildren();
 
+  const query = searchQuery.trim().toLowerCase();
+  const grouped = new Map(board.columns.map((col) => [col.id, []]));
+  for (const card of board.cards) grouped.get(card.column).push(card);
+
   for (const col of board.columns) {
     const colNode = columnTpl.content.firstElementChild.cloneNode(true);
     colNode.dataset.colId = col.id;
@@ -260,8 +251,10 @@ function render() {
     tag.style.background = col.accent || "#7c8a99";
     nameEl.textContent   = col.title;
 
-    const visible = cardsFor(col.id);
-    const total   = allCardsFor(col.id).length;
+    const group = grouped.get(col.id);
+    const total = group.length;
+    const visible = group.filter((card) => matchesFilters(card, query))
+      .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
     countEl.textContent = anyFilter ? `${visible.length}/${total}` : total;
 
     if (visible.length === 0) {
@@ -552,7 +545,7 @@ function showToast(msg) {
 // ── Modal ─────────────────────────────────────────────────────
 
 const modalOverlay  = document.getElementById("modal-overlay");
-const modalStatus   = document.getElementById("modal-status-badge");
+const modalColumn   = document.getElementById("modal-column");
 const modalTitle    = document.getElementById("modal-title");
 const modalNotes    = document.getElementById("modal-notes");
 const modalProjChoose = document.getElementById("modal-proj-choose");
@@ -572,9 +565,8 @@ function openModal(cardId) {
   modalDraft = { ...card };
   modalRevision++;
 
-  const col = board.columns.find((c) => c.id === card.column);
-  modalStatus.style.setProperty("--st-color", col ? col.accent : "#7c8a99");
-  modalStatus.innerHTML = `<i class="sdot"></i>${esc(col ? col.title : card.column)}`;
+  modalColumn.replaceChildren(...board.columns.map((col) => new Option(col.title, col.id)));
+  modalColumn.value = card.column;
 
   modalTitle.value = card.title;
   modalNotes.value  = card.notes || "";
@@ -626,6 +618,7 @@ function openModal(cardId) {
 
 function closeModal() {
   modalOverlay.hidden = true;
+  boardEl.querySelector(`.card[data-id="${CSS.escape(activeCardId)}"] .title`)?.focus();
   activeCardId = null;
   modalDraft = null;
   modalRevision++;
@@ -642,6 +635,7 @@ async function saveModal() {
       notes,
       project:  modalDraft.project || "",
       priority: modalDraft.priority,
+      ...(modalColumn.value !== modalDraft.column ? { column: modalColumn.value } : {}),
     });
     if (revision === modalRevision) closeModal();
   } catch (err) {
@@ -649,6 +643,7 @@ async function saveModal() {
   }
 }
 
+modalColumn.addEventListener("change", () => { modalRevision++; });
 modalTitle.addEventListener("input", () => { modalRevision++; });
 modalNotes.addEventListener("input", () => { modalRevision++; });
 modalClose.addEventListener("click", closeModal);

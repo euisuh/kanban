@@ -10,7 +10,7 @@ The server is **Python standard library only** — `http.server`, no Flask, no D
 
 ## Features
 
-- **Drag and drop** — move cards between columns with mouse or touch
+- **Move cards** — drag with mouse or touch, or open a card with Enter and change its Status
 - **Workflow insights** — see the busiest stage, a browser-only Monte Carlo delivery forecast, and how often its historical deadlines were met
 - **Quick-add** — add tasks from the top bar with inline syntax: `Fix login bug @Auth p1 | happens on Safari`
 - **Filters** — search cards by text, filter by project tag or priority
@@ -87,18 +87,18 @@ curl -X PATCH -H 'Content-Type: application/json' localhost:8080/api/cards/CARD_
 
 ## Quick start
 
-Run the [release container](https://github.com/euisuh/kanban/releases) on localhost with a persistent Docker volume:
-
-```bash
-docker run -d --name kanban -p 127.0.0.1:8097:8080 -v kanban-data:/data ghcr.io/euisuh/kanban:latest
-```
-
-Open [http://localhost:8097](http://localhost:8097). Use a version tag such as `v1.0.0` in place of `latest` to pin the image.
-
-For Compose, clone the repo and run `docker compose up -d`. Compose prepares ownership of the top-level `./data` directory. Add your local configuration before exposing the server beyond localhost. To use a local checkout as the build source:
+Clone the repo, build the container, and run it on localhost with a persistent Docker volume.
 
 ```bash
 docker build -t kanban-local .
+docker run -d --name kanban -p 127.0.0.1:8097:8080 -v kanban-data:/data kanban-local
+```
+
+Open [http://localhost:8097](http://localhost:8097). The volume stores the board, per-user boards, and uploads across container replacements. If you configured authentication or other settings in a local `.env` file, pass [`--env-file .env`](https://docs.docker.com/reference/cli/docker/container/run/#env) before the image name in `docker run`.
+
+For Compose, use the same local image. Compose reads the optional `.env` file and prepares ownership of the top-level `./data` directory.
+
+```bash
 KANBAN_IMAGE=kanban-local docker compose up -d --pull never
 ```
 
@@ -123,9 +123,9 @@ Set options in `.env` (Docker) or the environment (local):
 | `KANBAN_DEMO_CREDENTIAL` | — | Explicitly opt in with `username:password`. Use a distinct username and a nonempty password. |
 | `KANBAN_HOST` | `127.0.0.1` | Bind address (the Docker image sets `0.0.0.0`). |
 | `KANBAN_PORT` | `8080` | Bind port. |
-| `KANBAN_DATA_ROOT` | `data` | Root directory for per-user board files. |
+| `KANBAN_DATA_ROOT` | `data` | Root directory for per-user board files. The container uses `/data`. |
 | `KANBAN_DATA` | `data/board.json` | Board file used without auth or with one private credential. |
-| `KANBAN_UPLOADS` | `data/.uploads` | Upload root outside the application static files. Compose uses `/data/.uploads`. |
+| `KANBAN_UPLOADS` | `data/.uploads` | Upload root outside the application static files. The container uses `/data/.uploads`. |
 | `KANBAN_BASE_PATH` | — | Serve the board under a sub-path (e.g. `/kanban`) behind a reverse proxy. |
 | `KANBAN_DEMO_BASE_PATH` | — | Sub-path that exposes the demo board publicly. Requires an explicit demo credential and a different path from the private mount. |
 | `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
@@ -138,7 +138,7 @@ Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 10
 
 ## Data
 
-Open **Board settings → Export JSON** to download the current board. **Import JSON** replaces the board after confirmation. A backup contains cards, columns, timestamps, and settings. Uploaded image files live separately. An import with a missing image resets the background. For a full backup or a board larger than the 16 MiB import limit, stop the server and copy the board data and upload directories together.
+Open **Board settings → Export JSON** to download the current board. **Import JSON** replaces the board after confirmation. A backup contains cards, columns, timestamps, and settings. Imports require all five column IDs in order and restore the built-in titles and colors. If an older board file uses custom IDs, stop the server, back up the file, and map its column IDs and card assignments to `backlog`, `todo`, `doing`, `review`, and `done` before restarting. Uploaded image files live separately. An import with a missing image resets the background. For a full backup or a board larger than the 16 MiB import limit, stop the server and copy the board data and upload directories together.
 
 ### CLI
 
@@ -146,9 +146,12 @@ Run from a checkout against a running board. Use `--url` for a different port or
 
 ```bash
 python -m app.cli add 'Fix login bug @Auth p1 | happens on Safari'
+python -m app.cli import --from markdown tasks.md
 python -m app.cli export --format md > TODO.md
 python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 ```
+
+Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Each card is saved separately. If a request fails, earlier cards stay saved and the CLI reports how many it added. Importing the same file again creates duplicates.
 
 ## Project structure
 
@@ -174,7 +177,7 @@ python -m pytest
 node --test tests/board-flow.test.mjs
 ```
 
-The Python tests require `pytest` and permission to bind localhost. The frontend tests use Node’s built-in test runner. CI runs both suites, a browser smoke test, a server boot check, and a fresh Compose write check. To run the browser smoke test locally, install Playwright and its Chromium browser and run `python -m pytest tests/browser_smoke.py`.
+The Python tests require `pytest` and permission to bind localhost. The frontend tests use Node’s built-in test runner. CI runs both suites, a browser smoke test, a server boot check, a fresh Compose write check, and a standalone volume recreation test. To run the browser smoke test locally, install Playwright and its Chromium browser and run `python -m pytest tests/browser_smoke.py`.
 
 ## Nginx (optional)
 
@@ -209,7 +212,7 @@ Issues and pull requests are welcome.
 
 ## Releases
 
-Version tags such as `v1.0.0` run CI and then publish the GitHub release and the matching GHCR image. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
+Version tags such as `v1.0.0` run CI and then publish the tested Linux amd64 image to GHCR with a matching GitHub release. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
 
 ## Author
 

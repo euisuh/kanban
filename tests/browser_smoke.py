@@ -96,3 +96,23 @@ def test_board_workflow(running_board):
         page.locator("#board-import-file").set_input_files(download.value.path())
         expect(page.locator("#toast")).to_contain_text("Board imported")
         expect(page.get_by_text("After backup", exact=True)).to_have_count(0)
+
+
+def test_move_card_with_keyboard(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        page = browser.new_page()
+        page.goto(f"http://127.0.0.1:{running_board}/")
+        card = page.get_by_role("button", name="Make the board yours")
+        card.press("Enter")
+        status = page.get_by_label("Status")
+        expect(status).to_have_value("backlog")
+        page.keyboard.press("Tab")
+        expect(status).to_be_focused()
+        page.keyboard.press("End")
+        expect(status).to_have_value("done")
+        page.get_by_role("button", name="Save").press("Enter")
+        moved = page.locator('[data-col-id="done"]').get_by_role("button", name="Make the board yours")
+        expect(moved).to_be_focused()
+        page.reload()
+        expect(moved).to_be_visible()

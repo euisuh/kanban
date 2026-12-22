@@ -22,7 +22,3 @@ services:
     env_file:
       - path: ${KANBAN_ENV_FILE:-.env}
         required: false
-    environment:
-      KANBAN_DATA_ROOT: /data
-      KANBAN_DATA: /data/board.json
-      KANBAN_UPLOADS: /data/.uploads

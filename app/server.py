@@ -587,12 +587,12 @@ class KanbanHandler(BaseHTTPRequestHandler):
     def _json(
         self, status: HTTPStatus, body: object | None, send_body: bool = True, attachment: bool = False,
     ) -> None:
+        data = b"" if body is None else json.dumps(body, allow_nan=False).encode("utf-8")
         self.send_response(status)
         if body is None:
             self.send_header("content-length", "0")
             self.end_headers()
             return
-        data = json.dumps(body).encode("utf-8")
         self.send_header("content-type", "application/json")
         if attachment:
             self.send_header("content-disposition", 'attachment; filename="kanban-board.json"')
