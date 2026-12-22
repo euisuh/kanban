@@ -4,23 +4,71 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Playwright 1.60.0 does not support Ubuntu 26.04.
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b # v5.6.0
         with:
           python-version: '3.12'
-      - run: pip install pytest
+      - run: pip install pytest==8.4.2 playwright==1.60.0
       - run: python -m pytest -q
+      - run: playwright install --with-deps chromium
+      - run: python -m pytest -q tests/browser_smoke.py
+      - run: node --test tests/board-flow.test.mjs
       - name: Smoke test — server boots and serves the board
         run: |
           KANBAN_PORT=8097 KANBAN_DATA=/tmp/board.json python -m app.server &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
           for _ in $(seq 1 20); do
             curl -fsS http://127.0.0.1:8097/api/board >/dev/null && exit 0
             sleep 0.5
           done
           echo "server did not respond on :8097" >&2
           exit 1
+      - name: Build and write to a fresh Compose bind mount
+        env:
+          KANBAN_ENV_FILE: /dev/null
+        run: |
+          test ! -e data
+          docker build -t kanban-ci .
+          export KANBAN_IMAGE=kanban-ci
+          trap 'docker compose down' EXIT
+          docker compose up -d --pull never
+          test "$(docker compose exec -T kanban id -u)" = 10001
+          curl --retry 10 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:8097/api/board >/dev/null
+          curl --fail-with-body -sS -H 'Content-Type: application/json' \
+            -d '{"title":"Compose smoke test"}' http://127.0.0.1:8097/api/cards
+          docker compose exec -T kanban grep -q 'Compose smoke test' /data/board.json
+      - name: Check standalone volume survives container replacement
+        run: |
+          volume=$(docker volume create)
+          trap 'docker rm -f kanban-volume-test; docker volume rm "$volume"' EXIT
+          run_board() {
+            docker run -d --name kanban-volume-test -p 127.0.0.1:8098:8080 \
+              -v "$volume:/data" -e KANBAN_CREDENTIALS=alice:test,bob:test kanban-ci
+            curl --retry 10 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:8098/healthz
+          }
+          run_board
+          curl -fsS -u alice:test -H 'Content-Type: application/json' \
+            -d '{"title":"Persistent card"}' http://127.0.0.1:8098/api/cards
+          python -c 'import sys; sys.path.insert(0, "tests"); from test_server import _png_bytes; sys.stdout.buffer.write(_png_bytes())' > /tmp/background.png
+          image=$(curl -fsS -u alice:test -F 'file=@/tmp/background.png' http://127.0.0.1:8098/api/upload | jq -er .path)
+          docker rm -f kanban-volume-test
+          run_board
+          curl -fsS -u alice:test http://127.0.0.1:8098/api/board | jq -e '.cards[] | select(.title == "Persistent card")'
+          curl -fsS -u alice:test "http://127.0.0.1:8098$image" -o /tmp/restored.png
+          cmp /tmp/background.png /tmp/restored.png
+      - name: Save tested release image
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: docker save kanban-ci -o /tmp/kanban-image.tar
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: kanban-image
+          path: /tmp/kanban-image.tar
+          if-no-files-found: error

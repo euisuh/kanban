@@ -1,0 +1,119 @@
+"""Run with pytest after installing Playwright and Chromium."""
+
+import os
+
+from playwright.sync_api import expect, sync_playwright
+
+from test_server import _png_bytes, isolate_uploads, running_board
+
+
+def test_board_workflow(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(f"http://127.0.0.1:{running_board}/")
+        quick_add = page.locator("#quick-add")
+        card = page.locator('.card[data-id="welcome"]')
+        expect(card).to_be_visible()
+
+        pending = []
+        page.route("**/api/cards", lambda route: pending.append(route))
+        quick_add.fill("Submitted task")
+        with page.expect_request("**/api/cards"):
+            quick_add.press("Enter")
+        quick_add.fill("Next draft")
+        route = pending.pop()
+        route.fulfill(response=route.fetch())
+        expect(page.get_by_text("Submitted task", exact=True)).to_be_visible()
+        expect(quick_add).to_have_value("Next draft")
+
+        card.click()
+        title = page.locator("#modal-title")
+        title.fill("x" * 201)
+        page.locator("#modal-save").click()
+        expect(page.locator("#toast")).to_contain_text("title too long")
+        expect(title).to_be_visible()
+
+        page.route("**/api/cards/welcome", lambda route: pending.append(route))
+        title.fill("Saved title")
+        with page.expect_request("**/api/cards/welcome"):
+            page.locator("#modal-save").click()
+        page.locator("#modal-cancel").click()
+        card.click()
+        title.fill("New modal draft")
+        route = pending.pop()
+        route.fulfill(response=route.fetch())
+        expect(card).to_contain_text("Saved title")
+        expect(title).to_have_value("New modal draft")
+        page.locator("#modal-cancel").click()
+
+        grip = card.locator(".card-grip")
+        todo = page.locator('[data-col-id="todo"]')
+        page.evaluate("""
+            window.addEventListener('pointerdown', event => {
+              window.dragPointerId = event.pointerId;
+            }, {capture: true});
+        """)
+        moves = []
+        page.on("request", lambda req: moves.append(req) if req.url.endswith("/api/board/move") else None)
+        for signal in ("Escape", "pointercancel", "drop"):
+            source = grip.bounding_box()
+            target = todo.bounding_box()
+            page.mouse.move(source["x"] + source["width"] / 2, source["y"] + source["height"] / 2)
+            page.mouse.down()
+            page.mouse.move(target["x"] + target["width"] / 2, target["y"] + 80, steps=6)
+            expect(todo).to_have_class("column drag-over")
+            if signal == "Escape":
+                page.keyboard.press("Escape")
+            elif signal == "pointercancel":
+                page.evaluate("""
+                    window.dispatchEvent(new PointerEvent('pointercancel', {pointerId: window.dragPointerId}));
+                """)
+            page.mouse.up()
+            expect(todo.locator(".card[data-id=welcome]")).to_have_count(int(signal == "drop"))
+        assert len(moves) == 1
+
+        page.locator("#bg-toggle").click()
+        page.get_by_role("button", name="Upload", exact=True).click()
+        page.locator("#bg-file-input").set_input_files({
+            "name": "background.png", "mimeType": "image/png", "buffer": _png_bytes(),
+        })
+        expect(page.locator(".drop-upload img")).to_be_visible()
+        page.locator("#bg-apply").click()
+        expect(page.locator("#bg-layer")).to_have_attribute("data-on", "1")
+
+        page.locator("#bg-toggle").click()
+        with page.expect_download() as download:
+            page.get_by_role("link", name="Export JSON").click()
+        assert download.value.suggested_filename == "kanban-board.json"
+        page.locator("#bg-close").click()
+        quick_add.fill("After backup")
+        page.unroute("**/api/cards")
+        quick_add.press("Enter")
+        after_backup = page.locator(".card").get_by_text("After backup", exact=True)
+        expect(after_backup).to_be_visible()
+        page.locator("#bg-toggle").click()
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.locator("#board-import-file").set_input_files(download.value.path())
+        expect(page.locator("#toast")).to_contain_text("Board imported")
+        expect(after_backup).to_have_count(0)
+
+
+def test_move_card_with_keyboard(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        page = browser.new_page()
+        page.goto(f"http://127.0.0.1:{running_board}/")
+        card = page.get_by_role("button", name="Make the board yours")
+        card.press("Enter")
+        status = page.get_by_label("Status")
+        expect(status).to_have_value("backlog")
+        page.keyboard.press("Tab")
+        expect(status).to_be_focused()
+        page.keyboard.press("End")
+        expect(status).to_have_value("done")
+        page.get_by_role("button", name="Save").press("Enter")
+        moved = page.locator('[data-col-id="done"]').get_by_role("button", name="Make the board yours")
+        expect(moved).to_be_focused()
+        page.reload()
+        expect(moved).to_be_visible()

@@ -1,3 +1,5 @@
+import { deliveryForecast, flowSummary, mountedPath } from "./board-flow.mjs";
+
 /* ============================================================
    Kanban — Triage design system, vanilla JS
    ============================================================ */
@@ -32,7 +34,7 @@ function projectColor(name) {
 // ── API ───────────────────────────────────────────────────────
 
 async function api(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(mountedPath(path, document.baseURI), {
     headers: { "content-type": "application/json" },
     ...options,
   });
@@ -48,6 +50,7 @@ async function api(path, options = {}) {
 
 let board = { settings: { background: { type: "none", value: "", fit: "cover" } }, columns: [], cards: [] };
 let dragId = null;
+let movePending = false;
 let dropInfo = null;   // { colId, beforeId, index }
 let activeCardId = null;
 let toastTimer = null;
@@ -66,6 +69,7 @@ let projFilter = new Set();
 let priFilter  = new Set();
 
 // background panel draft state
+let bgRevision = 0;
 let bgDraft = { mode: "none", value: "", scrim: 30, uploadDataUrl: "" };
 
 // ── Quick-add parser ──────────────────────────────────────────
@@ -91,24 +95,11 @@ function parseQuickAdd(raw) {
 
 // ── Filtering / sorting ───────────────────────────────────────
 
-function cardsFor(columnId) {
-  const q = searchQuery.trim().toLowerCase();
-  return board.cards
-    .filter((c) => c.column === columnId)
-    .filter((c) => !projFilter.size || projFilter.has(c.project || ""))
-    .filter((c) => !priFilter.size  || priFilter.has(c.priority))
-    .filter((c) => {
-      if (!q) return true;
-      return [c.title, c.notes, c.project]
-        .some((v) => String(v || "").toLowerCase().includes(q));
-    })
-    .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
-}
-
-function allCardsFor(columnId) {
-  return board.cards
-    .filter((c) => c.column === columnId)
-    .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
+function matchesFilters(card, query) {
+  return (!projFilter.size || projFilter.has(card.project || ""))
+    && (!priFilter.size || priFilter.has(card.priority))
+    && (!query || [card.title, card.notes, card.project]
+      .some((value) => String(value || "").toLowerCase().includes(query)));
 }
 
 // ── Render ────────────────────────────────────────────────────
@@ -215,12 +206,23 @@ function renderCard(card) {
 
   node.addEventListener("click", (e) => {
     if (e.target.closest(".card-grip")) return;
-    if (justDragged) return;
+    if (justDragged && e.detail) return;
     openModal(card.id);
   });
 
   return node;
 }
+
+const forecastEl = document.getElementById("delivery-forecast");
+const flowDetails = forecastEl.closest("details");
+
+function renderForecast() {
+  if (!flowDetails.open) return;
+  forecastEl.textContent = deliveryForecast(board);
+  forecastEl.hidden = !forecastEl.textContent;
+}
+
+flowDetails.addEventListener("toggle", renderForecast);
 
 function render() {
   renderProjFilterChips();
@@ -229,7 +231,13 @@ function render() {
   const anyFilter = projFilter.size || priFilter.size || searchQuery.trim();
   clearBtn.hidden = !anyFilter;
 
+  document.getElementById("flow-summary").textContent = flowSummary(board);
+  renderForecast();
   boardEl.replaceChildren();
+
+  const query = searchQuery.trim().toLowerCase();
+  const grouped = new Map(board.columns.map((col) => [col.id, []]));
+  for (const card of board.cards) grouped.get(card.column).push(card);
 
   for (const col of board.columns) {
     const colNode = columnTpl.content.firstElementChild.cloneNode(true);
@@ -243,8 +251,10 @@ function render() {
     tag.style.background = col.accent || "#7c8a99";
     nameEl.textContent   = col.title;
 
-    const visible = cardsFor(col.id);
-    const total   = allCardsFor(col.id).length;
+    const group = grouped.get(col.id);
+    const total = group.length;
+    const visible = group.filter((card) => matchesFilters(card, query))
+      .sort((a, b) => (a.sortIndex ?? 0) - (b.sortIndex ?? 0) || a.createdAt - b.createdAt);
     countEl.textContent = anyFilter ? `${visible.length}/${total}` : total;
 
     if (visible.length === 0) {
@@ -288,7 +298,7 @@ function updateDropVisuals(info) {
   document.querySelectorAll(".drop-line").forEach((l) => l.remove());
   if (!info) return;
 
-  const colEl = document.querySelector(`.column[data-col-id="${info.colId}"]`);
+  const colEl = document.querySelector(`.column[data-col-id="${CSS.escape(info.colId)}"]`);
   if (!colEl) return;
   colEl.classList.add("drag-over");
 
@@ -343,7 +353,7 @@ function stopAutoScroll() {
 
 function createGhost(cardId, x, y, offX, offY, w) {
   if (ghostEl) ghostEl.remove();
-  const srcEl = document.querySelector(`.card[data-id="${cardId}"]`);
+  const srcEl = document.querySelector(`.card[data-id="${CSS.escape(cardId)}"]`);
   if (!srcEl) return;
   ghostEl = document.createElement("div");
   ghostEl.className = "drag-ghost";
@@ -366,7 +376,7 @@ function removeGhost() {
 
 function onPointerMove(e) {
   const d = dragState;
-  if (!d) return;
+  if (!d || e.pointerId !== d.pointerId) return;
   const dx = e.clientX - d.startX, dy = e.clientY - d.startY;
   if (!d.started) {
     if (Math.hypot(dx, dy) < d.threshold) return;
@@ -384,10 +394,10 @@ function onPointerMove(e) {
   updateAutoScroll(e.clientX, e.clientY);
 }
 
-async function onPointerUp() {
+function endDrag() {
   window.removeEventListener("pointermove", onPointerMove);
   window.removeEventListener("pointerup", onPointerUp);
-  window.removeEventListener("pointercancel", onPointerUp);
+  window.removeEventListener("pointercancel", cancelDrag);
   stopAutoScroll();
   document.body.classList.remove("dragging-active");
   removeGhost();
@@ -403,16 +413,32 @@ async function onPointerUp() {
     justDragged = true;
     clearTimeout(justDraggedTimer);
     justDraggedTimer = setTimeout(() => { justDragged = false; }, 320);
-    if (info && info.beforeId !== d.id) {
-      try { await moveCard(d.id, info.colId, info.beforeId); }
-      catch (err) { console.error(err); render(); }
-    } else {
-      render();
-    }
+    return { id: d.id, info };
+  }
+  return null;
+}
+
+function cancelDrag(e) {
+  if (e && e.pointerId !== dragState?.pointerId) return;
+  if (endDrag()) render();
+}
+
+async function onPointerUp(e) {
+  if (e.pointerId !== dragState?.pointerId) return;
+  const drop = endDrag();
+  if (!drop) return;
+
+  const { id, info } = drop;
+  if (info && info.beforeId !== id) {
+    try { await moveCard(id, info.colId, info.beforeId); }
+    catch (err) { showToast(err.message); render(); }
+  } else {
+    render();
   }
 }
 
 function beginDrag(e, cardId, fromGrip) {
+  if (movePending || dragState) return;
   if (e.pointerType === "mouse" && e.button !== 0) return;
   if (!fromGrip && e.pointerType !== "mouse") return; // touch must use the grip
   const cardEl = e.currentTarget.closest(".card");
@@ -421,7 +447,7 @@ function beginDrag(e, cardId, fromGrip) {
   try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
   const rect = cardEl.getBoundingClientRect();
   dragState = {
-    id: cardId, started: false,
+    id: cardId, pointerId: e.pointerId, started: false,
     startX: e.clientX, startY: e.clientY,
     offX: e.clientX - rect.left, offY: e.clientY - rect.top,
     w: rect.width,
@@ -429,7 +455,7 @@ function beginDrag(e, cardId, fromGrip) {
   };
   window.addEventListener("pointermove", onPointerMove, { passive: false });
   window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", onPointerUp);
+  window.addEventListener("pointercancel", cancelDrag);
 }
 
 // ── CRUD ──────────────────────────────────────────────────────
@@ -455,21 +481,18 @@ async function deleteCard(id) {
 }
 
 async function moveCard(id, colId, beforeId) {
-  if (beforeId === id) return;
-  const card = board.cards.find((c) => c.id === id);
-  if (!card) return;
-
-  const ordered = allCardsFor(colId).filter((c) => c.id !== id);
-  const insertAt = beforeId ? ordered.findIndex((c) => c.id === beforeId) : -1;
-  card.column = colId;
-  ordered.splice(insertAt >= 0 ? insertAt : ordered.length, 0, card);
-  ordered.forEach((c, i) => { c.sortIndex = i; });
-  render();
-
-  await Promise.all(ordered.map((c) =>
-    updateCard(c.id, { column: c.column, sortIndex: c.sortIndex }, false)
-  ));
-  render();
+  movePending = true;
+  try {
+    const changed = await api("/api/board/move", {
+      method: "PATCH",
+      body: JSON.stringify({ id, column: colId, beforeId }),
+    });
+    const positions = new Map(changed.map((card) => [card.id, card]));
+    board.cards = board.cards.map((card) => ({ ...card, ...positions.get(card.id) }));
+    render();
+  } finally {
+    movePending = false;
+  }
 }
 
 // ── Toast ─────────────────────────────────────────────────────
@@ -522,7 +545,7 @@ function showToast(msg) {
 // ── Modal ─────────────────────────────────────────────────────
 
 const modalOverlay  = document.getElementById("modal-overlay");
-const modalStatus   = document.getElementById("modal-status-badge");
+const modalColumn   = document.getElementById("modal-column");
 const modalTitle    = document.getElementById("modal-title");
 const modalNotes    = document.getElementById("modal-notes");
 const modalProjChoose = document.getElementById("modal-proj-choose");
@@ -533,16 +556,17 @@ const modalSave     = document.getElementById("modal-save");
 const modalDelete   = document.getElementById("modal-delete");
 
 let modalDraft = null;
+let modalRevision = 0;
 
 function openModal(cardId) {
   const card = board.cards.find((c) => c.id === cardId);
   if (!card) return;
   activeCardId = cardId;
   modalDraft = { ...card };
+  modalRevision++;
 
-  const col = board.columns.find((c) => c.id === card.column);
-  modalStatus.style.setProperty("--st-color", col ? col.accent : "#7c8a99");
-  modalStatus.innerHTML = `<i class="sdot"></i>${esc(col ? col.title : card.column)}`;
+  modalColumn.replaceChildren(...board.columns.map((col) => new Option(col.title, col.id)));
+  modalColumn.value = card.column;
 
   modalTitle.value = card.title;
   modalNotes.value  = card.notes || "";
@@ -561,6 +585,7 @@ function openModal(cardId) {
     btn.innerHTML = `<i class="swatch" style="background:${color}"></i>${esc(name)}`;
     btn.addEventListener("click", () => {
       modalDraft.project = name;
+      modalRevision++;
       modalProjChoose.querySelectorAll("button").forEach((b) => {
         b.dataset.on = b === btn ? "1" : "0";
       });
@@ -579,6 +604,7 @@ function openModal(cardId) {
     btn.innerHTML = `<i class="swatch" style="background:${p.color};border-radius:50%"></i>${p.short} <small style="opacity:.6;font-size:10px">${p.name}</small>`;
     btn.addEventListener("click", () => {
       modalDraft.priority = pri;
+      modalRevision++;
       modalPriChoose.querySelectorAll("button").forEach((b) => {
         b.dataset.on = b === btn ? "1" : "0";
       });
@@ -592,12 +618,15 @@ function openModal(cardId) {
 
 function closeModal() {
   modalOverlay.hidden = true;
+  boardEl.querySelector(`.card[data-id="${CSS.escape(activeCardId)}"] .title`)?.focus();
   activeCardId = null;
   modalDraft = null;
+  modalRevision++;
 }
 
 async function saveModal() {
   if (!modalDraft || !activeCardId) return;
+  const revision = modalRevision;
   const title = modalTitle.value.trim() || "Untitled";
   const notes = modalNotes.value;
   try {
@@ -606,13 +635,17 @@ async function saveModal() {
       notes,
       project:  modalDraft.project || "",
       priority: modalDraft.priority,
+      ...(modalColumn.value !== modalDraft.column ? { column: modalColumn.value } : {}),
     });
-    closeModal();
+    if (revision === modalRevision) closeModal();
   } catch (err) {
-    console.error("Failed to save card:", err);
+    showToast(err.message);
   }
 }
 
+modalColumn.addEventListener("change", () => { modalRevision++; });
+modalTitle.addEventListener("input", () => { modalRevision++; });
+modalNotes.addEventListener("input", () => { modalRevision++; });
 modalClose.addEventListener("click", closeModal);
 modalCancel.addEventListener("click", closeModal);
 modalSave.addEventListener("click", saveModal);
@@ -627,7 +660,7 @@ modalOverlay.addEventListener("mousedown", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (dragState) { onPointerUp(); return; } // cancel active drag first
+    if (dragState) { cancelDrag(); return; }
     if (!modalOverlay.hidden) closeModal();
     if (!bgOverlay.hidden) closeBgPanel();
   }
@@ -659,7 +692,8 @@ function applyBg(settings) {
   }
 
   let css = "";
-  if (type === "url" || type === "upload") css = `url("${cssUrl(value)}")`;
+  if (type === "upload") css = `url("${cssUrl(mountedPath(value, document.baseURI))}")`;
+  else if (type === "url") css = `url("${cssUrl(value)}")`;
   else if (type === "preset") {
     const preset = BG_PRESETS.find((p) => p.id === value);
     if (preset) css = preset.css;
@@ -694,7 +728,12 @@ function renderBgPanel() {
     btn.dataset.on = bgDraft.mode === m.id ? "1" : "0";
     btn.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${m.icon}</svg>${m.label}`;
     btn.addEventListener("click", () => {
-      if (bgDraft.mode !== m.id) { bgDraft.value = ""; bgDraft.uploadDataUrl = ""; }
+      if (bgDraft.mode !== m.id) {
+        _bgFileToken++;
+        bgDraft.value = "";
+        bgDraft.uploadDataUrl = "";
+      }
+      bgRevision++;
       bgDraft.mode = m.id;
       renderBgPanel();
     });
@@ -718,6 +757,7 @@ function renderBgPanel() {
       btn.dataset.on = bgDraft.value === p.id ? "1" : "0";
       btn.style.background = p.css;
       btn.addEventListener("click", () => {
+        bgRevision++;
         bgDraft.value = p.id;
         grid.querySelectorAll(".bg-preset").forEach((b) => {
           b.dataset.on = b === btn ? "1" : "0";
@@ -738,7 +778,7 @@ function renderBgPanel() {
     inp.type = "text";
     inp.value = bgDraft.value || "";
     inp.placeholder = "https://…/photo.jpg";
-    inp.addEventListener("input", () => { bgDraft.value = inp.value; });
+    inp.addEventListener("input", () => { bgRevision++; bgDraft.value = inp.value; });
     field.append(lbl, inp);
     bgBody.appendChild(field);
   }
@@ -778,6 +818,7 @@ function renderBgPanel() {
     slider.type = "range";
     slider.min = "0"; slider.max = "80"; slider.value = String(bgDraft.scrim);
     slider.addEventListener("input", () => {
+      bgRevision++;
       bgDraft.scrim = Number(slider.value);
       lbl.textContent = `Darken for legibility — ${bgDraft.scrim}%`;
       document.getElementById("bg-layer").style.setProperty("--bg-scrim", `rgba(12,24,36,${bgDraft.scrim / 100})`);
@@ -791,6 +832,7 @@ function renderBgPanel() {
 let _bgFileToken = 0;
 function handleBgFile(file) {
   if (!file || !file.type.startsWith("image/")) return;
+  bgRevision++;
   const token = ++_bgFileToken;
   const reader = new FileReader();
   reader.onload = (ev) => {
@@ -804,11 +846,13 @@ function handleBgFile(file) {
 bgFileInput.addEventListener("change", (e) => handleBgFile(e.target.files[0]));
 
 function openBgPanel() {
+  bgRevision++;
+  _bgFileToken++;
   const bg = board.settings?.background || { type: "none", value: "", fit: "cover" };
   const mode = bg.type === "image" ? "upload" : bg.type;
   bgDraft = {
     mode,
-    value:         (mode === "url" || mode === "preset") ? (bg.value || "") : "",
+    value:         bg.value || "",
     scrim:         typeof bg.scrim === "number" ? bg.scrim : 30,
     uploadDataUrl: "",
   };
@@ -817,6 +861,8 @@ function openBgPanel() {
 }
 
 function closeBgPanel() {
+  bgRevision++;
+  _bgFileToken++;
   bgOverlay.hidden = true;
 }
 
@@ -830,24 +876,26 @@ function dataUrlToBlob(dataUrl) {
 }
 
 async function applyBgPanel() {
+  const revision = bgRevision;
+  const { scrim } = bgDraft;
   let type  = bgDraft.mode;
   let value = bgDraft.value || "";
   let fit   = "cover";
 
-  if (type === "upload") {
-    if (!bgDraft.uploadDataUrl) { closeBgPanel(); return; }
+  if (type === "upload" && bgDraft.uploadDataUrl) {
     try {
       const blob = dataUrlToBlob(bgDraft.uploadDataUrl);
       if (!blob.type.startsWith("image/")) throw new Error("Not an image");
       const ext  = blob.type === "image/png" ? ".png" : blob.type === "image/gif" ? ".gif" : ".jpg";
       const fd = new FormData();
       fd.append("file", blob, "background" + ext);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await fetch(mountedPath("/api/upload", document.baseURI), { method: "POST", body: fd });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || "Server rejected upload");
       }
       const { path } = await res.json();
+      if (revision !== bgRevision) return;
       type = "upload"; value = path;
     } catch (err) {
       console.error(err);
@@ -856,18 +904,22 @@ async function applyBgPanel() {
     }
   }
 
+  if (type === "upload" && !value) {
+    showToast("Choose an image first");
+    return;
+  }
   if (type === "none") value = "";
 
   try {
     const settings = await api("/api/board/settings", {
       method: "PATCH",
-      body: JSON.stringify({ background: { type, value, fit, scrim: bgDraft.scrim } }),
+      body: JSON.stringify({ background: { type, value, fit, scrim } }),
     });
     board.settings = { background: settings.background };
     applyBg(board.settings);
-    closeBgPanel();
+    if (revision === bgRevision) closeBgPanel();
   } catch (err) {
-    console.error("Failed to apply background:", err);
+    showToast(err.message);
   }
 }
 
@@ -877,6 +929,30 @@ bgCancel.addEventListener("click", closeBgPanel);
 bgApply.addEventListener("click", applyBgPanel);
 bgOverlay.addEventListener("mousedown", (e) => {
   if (e.target === bgOverlay) closeBgPanel();
+});
+
+const importButton = document.getElementById("board-import");
+const importFile = document.getElementById("board-import-file");
+importButton.addEventListener("click", () => importFile.click());
+importFile.addEventListener("change", async () => {
+  const [file] = importFile.files;
+  importFile.value = "";
+  if (!file || !window.confirm("Replace this board with the selected backup?")) return;
+
+  const revision = bgRevision;
+  importButton.disabled = true;
+  try {
+    if (file.size > 16 * 1024 * 1024) throw new Error("Backup exceeds 16 MiB");
+    board = await api("/api/board/import", { method: "POST", body: await file.text() });
+    applyBg(board.settings);
+    render();
+    if (revision === bgRevision) closeBgPanel();
+    showToast("Board imported");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    importButton.disabled = false;
+  }
 });
 
 // ── Quick-add ─────────────────────────────────────────────────
@@ -924,10 +1000,15 @@ function renderQaPreview(raw) {
   qaPreview.classList.remove("hidden");
 }
 
-quickAddEl.addEventListener("input", () => renderQaPreview(quickAddEl.value));
+let quickAddRevision = 0;
+quickAddEl.addEventListener("input", () => {
+  quickAddRevision++;
+  renderQaPreview(quickAddEl.value);
+});
 
 cardForm.addEventListener("submit", async (e) => {
   e.preventDefault();
+  const revision = quickAddRevision;
   const raw = quickAddEl.value.trim();
   if (!raw) return;
   const { title, project, priority, notes } = parseQuickAdd(raw);
@@ -946,8 +1027,11 @@ cardForm.addEventListener("submit", async (e) => {
       }),
     });
     board.cards.push(card);
-    quickAddEl.value = "";
-    qaPreview.classList.add("hidden");
+    if (revision === quickAddRevision) {
+      quickAddRevision++;
+      quickAddEl.value = "";
+      qaPreview.classList.add("hidden");
+    }
     render();
     showToast("Added to " + (firstCol?.title || "Backlog"));
   } catch (err) {

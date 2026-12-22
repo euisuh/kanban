@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from app.storage import BoardStore
+from app import storage
+from app.storage import BoardQuotaError, BoardStore
 
 
 def test_store_creates_default_board(tmp_path: Path) -> None:
@@ -13,6 +14,22 @@ def test_store_creates_default_board(tmp_path: Path) -> None:
     assert [column["id"] for column in board["columns"]] == ["backlog", "todo", "doing", "review", "done"]
     assert board["cards"][0]["title"] == "Make the board yours"
     assert (tmp_path / "board.json").exists()
+
+
+def test_demo_limits_preserve_existing_data_and_allow_shrinking(tmp_path, monkeypatch):
+    path = tmp_path / "board.json"
+    store = BoardStore(path, demo=True)
+    monkeypatch.setattr(storage, "DEMO_MAX_CARDS", 2)
+    card = store.create_card("Demo", "📌" * 20, "todo")
+    before = path.read_bytes()
+    with pytest.raises(BoardQuotaError, match="card limit"):
+        store.create_card("Extra", "", "todo")
+    monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before) - 1)
+    with pytest.raises(BoardQuotaError, match="stored bytes"):
+        store.update_card(card["id"], {"notes": "📌" * 21})
+    assert path.read_bytes() == before
+    store.delete_card(card["id"])
+    assert path.stat().st_size < len(before) - 1
 
 
 def test_card_lifecycle_persists(tmp_path: Path) -> None:
@@ -106,3 +123,31 @@ def test_update_settings_rejects_unsafe_background_urls(tmp_path: Path) -> None:
         store.update_settings({"background": {"type": "url", "value": "/uploads/abcdef123456.png", "fit": "cover"}})
     with pytest.raises(ValueError):
         store.update_settings({"background": {"type": "upload", "value": "/uploads/not-hex.png", "fit": "cover"}})
+
+
+def test_move_reorders_in_one_save_and_rejects_stale_anchor(tmp_path, monkeypatch):
+    store = BoardStore(tmp_path / "board.json")
+    first = store.create_card("First", "", "done")
+    second = store.create_card("Second", "", "done")
+    original = store.path.read_bytes()
+    with pytest.raises(ValueError, match="no longer in this column"):
+        store.move_card({"id": "welcome", "column": "done", "beforeId": "missing"})
+    assert store.path.read_bytes() == original
+
+    writes = []
+    save = store.save
+
+    def record_save(board):
+        writes.append(board)
+        return save(board)
+
+    monkeypatch.setattr(store, "save", record_save)
+    positions = store.move_card({"id": "welcome", "column": "done", "beforeId": first["id"]})
+    assert len(writes) == 1
+    assert [(card["id"], card["sortIndex"]) for card in positions] == [
+        ("welcome", 0), (first["id"], 1), (second["id"], 2),
+    ]
+    cards = store.load()["cards"]
+    assert cards[0]["completedAt"] > 0
+    assert cards[1]["completedAt"] == first["completedAt"]
+    assert "completedAt" not in store.update_card("welcome", {"column": "doing"})

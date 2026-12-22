@@ -20,6 +20,8 @@ DEFAULT_COLUMNS = [
     {"id": "done",    "title": "Done",         "accent": "#2f9268"},
 ]
 
+COLUMN_IDS = tuple(column["id"] for column in DEFAULT_COLUMNS)
+
 UPLOAD_BACKGROUND_RE = re.compile(r"^/uploads/[0-9a-fA-F]+\.(?:jpg|jpeg|png|webp|gif)$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
@@ -54,6 +56,16 @@ def _priority(value: Any) -> int:
 
 
 LIMITS = {"title": 200, "notes": 10_000, "project": 64}
+DEMO_MAX_CARDS = 200
+DEMO_MAX_BYTES = 1024 * 1024
+
+
+class BoardQuotaError(ValueError):
+    pass
+
+
+class CardNotFound(KeyError):
+    pass
 
 
 def _text(value: Any, field: str) -> str:
@@ -88,6 +100,7 @@ def _valid_background_value(bg_type: str, value: str) -> bool:
 @dataclass
 class BoardStore:
     path: Path
+    demo: bool = False
 
     def __post_init__(self) -> None:
         self._lock = RLock()
@@ -105,11 +118,23 @@ class BoardStore:
                 # Refuse to continue: any later save would overwrite the damaged file.
                 raise RuntimeError(f"{self.path} is not valid JSON; fix or restore it") from exc
 
-            return self._normalized(board)
+            try:
+                return self._normalized(board)
+            except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError(f"{self.path}: invalid board data") from exc
 
     def save(self, board: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             board = self._normalized(board)
+            serialized = None
+            if self.demo:
+                serialized = json.dumps(board, indent=2, sort_keys=True, allow_nan=False) + "\n"
+                size = len(serialized.encode("utf-8"))
+                # Let existing oversized demo boards shrink.
+                if size > DEMO_MAX_BYTES and (
+                    not self.path.exists() or size >= self.path.stat().st_size
+                ):
+                    raise BoardQuotaError(f"Demo board exceeds {DEMO_MAX_BYTES} stored bytes")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
                 prefix=f".{self.path.name}.",
@@ -117,9 +142,12 @@ class BoardStore:
                 dir=str(self.path.parent),
             )
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(board, handle, indent=2, sort_keys=True)
-                    handle.write("\n")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    if serialized is None:
+                        json.dump(board, handle, indent=2, sort_keys=True, allow_nan=False)
+                        handle.write("\n")
+                    else:
+                        handle.write(serialized)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp_name, self.path)
@@ -129,6 +157,46 @@ class BoardStore:
             return board
 
     # Mutators hold the lock across load+save; RLock makes the inner load/save re-entrant.
+    def import_board(self, board: dict[str, Any]) -> dict[str, Any]:
+        columns, cards, settings = (board.get(key) for key in ("columns", "cards", "settings"))
+        if not isinstance(columns, list) or not columns or not isinstance(cards, list) or not isinstance(settings, dict):
+            raise ValueError("Backup requires columns, cards, and settings")
+        if tuple(column.get("id") if isinstance(column, dict) else None for column in columns) != COLUMN_IDS:
+            raise ValueError("Backup must use the five fixed columns in order")
+        if self.demo and len(cards) > DEMO_MAX_CARDS:
+            raise BoardQuotaError(f"Demo board exceeds its {DEMO_MAX_CARDS}-card limit")
+        card_ids = set()
+        for card in cards:
+            if not isinstance(card, dict):
+                raise ValueError("Invalid card in backup")
+            card_id = card.get("id")
+            if not isinstance(card_id, str) or not card_id or card_id in card_ids:
+                raise ValueError("Invalid or duplicate card ID in backup")
+            card_ids.add(card_id)
+            column = card.get("column")
+            if not isinstance(column, str) or column not in COLUMN_IDS:
+                raise ValueError("Unknown card column in backup")
+            if not _text(card.get("title"), "title"):
+                raise ValueError("Card title is required")
+            _text(card.get("notes", ""), "notes")
+            _text(card.get("project", ""), "project")
+            _priority(card.get("priority", 4))
+            _sort_index(card.get("sortIndex", 0))
+            for field in ("createdAt", "updatedAt", "completedAt"):
+                if field in card and (type(card[field]) is not int or card[field] <= 0):
+                    raise ValueError(f"Invalid {field} in backup")
+        bg = settings.get("background")
+        if not isinstance(bg, dict) or not isinstance(bg.get("value"), str) or not _valid_background_value(
+            bg.get("type"), bg["value"]
+        ):
+            raise ValueError("Invalid background in backup")
+        scrim = bg.get("scrim", 30)
+        if type(scrim) not in (int, float) or not 0 <= scrim <= 80:
+            raise ValueError("Invalid background scrim in backup")
+        if bg.get("fit", "cover") not in ("cover", "contain", "center"):
+            raise ValueError("Invalid background fit in backup")
+        return self.save(board)
+
     def create_card(self, title: str, notes: str, column: str, project: str = "", priority: int = 4) -> dict[str, Any]:
         with self._lock:
             title = _text(title, "title")
@@ -140,6 +208,8 @@ class BoardStore:
 
             board = self.load()
             self._require_column(board, column)
+            if self.demo and len(board["cards"]) >= DEMO_MAX_CARDS:
+                raise BoardQuotaError(f"Demo board has reached its {DEMO_MAX_CARDS}-card limit")
             now = int(time.time())
             sort_index = max((card.get("sortIndex", 0) for card in board["cards"] if card["column"] == column), default=-1) + 1
             card = {
@@ -153,6 +223,8 @@ class BoardStore:
                 "createdAt": now,
                 "updatedAt": now,
             }
+            if column == "done":
+                card["completedAt"] = now
             board["cards"].append(card)
             self.save(board)
             return card
@@ -173,15 +245,70 @@ class BoardStore:
                 card["project"] = _text(patch["project"], "project")
             if "priority" in patch:
                 card["priority"] = _priority(patch["priority"])
+            now = int(time.time())
             if "column" in patch:
                 column = str(patch["column"])
                 self._require_column(board, column)
-                card["column"] = column
+                if column != card["column"] and "sortIndex" not in patch:
+                    card["sortIndex"] = max(
+                        (item["sortIndex"] for item in board["cards"] if item["column"] == column), default=-1
+                    ) + 1
+                self._set_column(card, column, now)
             if "sortIndex" in patch:
                 card["sortIndex"] = _sort_index(patch["sortIndex"])
-            card["updatedAt"] = int(time.time())
+            card["updatedAt"] = now
             self.save(board)
             return card
+
+    def move_card(self, move: dict[str, Any]) -> list[dict[str, Any]]:
+        card_id, column, before_id = (move.get(key) for key in ("id", "column", "beforeId"))
+        if not isinstance(card_id, str) or not isinstance(column, str):
+            raise ValueError("Card id and column are required")
+        if before_id is not None and (not isinstance(before_id, str) or before_id == card_id):
+            raise ValueError("Invalid destination card")
+
+        with self._lock:
+            board = self.load()
+            self._require_column(board, column)
+            card = self._find_card(board, card_id)
+            ordered = sorted(
+                (item for item in board["cards"] if item["column"] == column and item is not card),
+                key=lambda item: (item["sortIndex"], item["createdAt"]),
+            )
+            index = len(ordered)
+            if before_id is not None:
+                for index, item in enumerate(ordered):
+                    if item["id"] == before_id:
+                        break
+                else:
+                    raise ValueError("Destination card is no longer in this column")
+            ordered.insert(index, card)
+            now = int(time.time())
+            changed = []
+            for sort_index, item in enumerate(ordered):
+                if item["column"] == column and item["sortIndex"] == sort_index:
+                    continue
+                self._set_column(item, column, now)
+                item["sortIndex"] = sort_index
+                if item is card:
+                    item["updatedAt"] = now
+                changed.append({
+                    "id": item["id"], "column": column, "sortIndex": sort_index,
+                    "updatedAt": item["updatedAt"], "completedAt": item.get("completedAt"),
+                })
+            if changed:
+                self.save(board)
+            return changed
+
+    @staticmethod
+    def _set_column(card: dict[str, Any], column: str, now: int) -> None:
+        if card["column"] == column:
+            return
+        card["column"] = column
+        if column == "done":
+            card["completedAt"] = now
+        else:
+            card.pop("completedAt", None)
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -219,12 +346,15 @@ class BoardStore:
             original = len(board["cards"])
             board["cards"] = [card for card in board["cards"] if card["id"] != card_id]
             if len(board["cards"]) == original:
-                raise KeyError(card_id)
+                raise CardNotFound(card_id)
             self.save(board)
 
     def _normalized(self, board: dict[str, Any]) -> dict[str, Any]:
         columns = board.get("columns") or DEFAULT_COLUMNS
-        column_ids = {column["id"] for column in columns}
+        stored_ids = tuple(column.get("id") if isinstance(column, dict) else None for column in columns)
+        if stored_ids != tuple(column_id for column_id in COLUMN_IDS if column_id in stored_ids):
+            raise ValueError("Board must use supported columns in order")
+        columns = [column.copy() for column in DEFAULT_COLUMNS]
         cards = []
         now = int(time.time())
         for index, raw in enumerate(board.get("cards", [])):
@@ -243,8 +373,11 @@ class BoardStore:
                 "createdAt": int(raw.get("createdAt") or now),
                 "updatedAt": int(raw.get("updatedAt") or now),
             }
-            if card["column"] not in column_ids:
+            if card["column"] not in COLUMN_IDS:
                 card["column"] = columns[0]["id"]
+            completed_at = raw.get("completedAt")
+            if card["column"] == "done" and type(completed_at) is int and completed_at > 0:
+                card["completedAt"] = completed_at
             cards.append(card)
         bg_raw = (board.get("settings") or {}).get("background") or {}
         bg_type = bg_raw.get("type", "none") if bg_raw.get("type") in ("none", "url", "upload", "preset") else "none"
@@ -259,7 +392,7 @@ class BoardStore:
         for card in board["cards"]:
             if card["id"] == card_id:
                 return card
-        raise KeyError(card_id)
+        raise CardNotFound(card_id)
 
     def _require_column(self, board: dict[str, Any], column: str) -> None:
         if column not in {item["id"] for item in board["columns"]}:

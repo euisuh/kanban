@@ -1,6 +1,18 @@
 services:
+  data-init:
+    image: ${KANBAN_IMAGE:-ghcr.io/euisuh/kanban:latest}
+    # build: .
+    user: "0:0"
+    command: ["chown", "kanban:kanban", "/data"]
+    volumes:
+      - ./data:/data
+
   kanban:
-    build: .
+    image: ${KANBAN_IMAGE:-ghcr.io/euisuh/kanban:latest}
+    # build: .
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
     container_name: kanban
     restart: unless-stopped
     ports:
@@ -8,9 +20,5 @@ services:
     volumes:
       - ./data:/data
     env_file:
-      - .env
-    environment:
-      KANBAN_DATA_ROOT: /data
-      KANBAN_DATA: /data/board.json
-      KANBAN_UPLOADS: /data/uploads
-      KANBAN_DEMO_CREDENTIAL: ${KANBAN_DEMO_CREDENTIAL:-demo:demo}
+      - path: ${KANBAN_ENV_FILE:-.env}
+        required: false

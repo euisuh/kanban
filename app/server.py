@@ -13,17 +13,22 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
-from urllib.parse import unquote, urlparse
+from time import monotonic
+from urllib.parse import quote, unquote, urlparse
 
-from .storage import BoardStore
+from .storage import BoardQuotaError, BoardStore, CardNotFound, UPLOAD_BACKGROUND_RE
 
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-DEFAULT_UPLOADS = ROOT / "static" / "uploads"
+DEFAULT_UPLOADS = "data/.uploads"
 ALLOWED_UPLOAD_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
-MAX_JSON_BYTES = 1024 * 1024  # 1 MB
+MAX_UPLOAD_STORAGE_BYTES = 100 * 1024 * 1024  # per board
+MAX_UPLOAD_FILES = 100
+REQUEST_TIMEOUT = 10  # seconds
+MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
+MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
 
 _MIME_TO_EXT = {
     "image/jpeg": ".jpg",
@@ -45,8 +50,34 @@ def _is_valid_image_bytes(data: bytes) -> bool:
     return False
 
 
-def _uploads_root() -> Path:
-    return Path(os.environ.get("KANBAN_UPLOADS", str(DEFAULT_UPLOADS))).resolve()
+def _uploads_root(username: str) -> Path:
+    root = Path(os.environ.get("KANBAN_UPLOADS", DEFAULT_UPLOADS)).resolve()
+    if root.is_relative_to(STATIC):
+        raise ValueError("Upload storage must be outside the static directory")
+    owner = root / ".demo" if _is_demo(username) else (root / ".users" / username if username else root)
+    if owner.resolve() != owner:
+        raise ValueError("Upload storage may not use symlinked owner directories")
+    return owner
+
+
+_upload_lock = Lock()
+
+
+def _background_upload(settings: dict) -> str:
+    bg = settings.get("background")
+    if isinstance(bg, dict) and bg.get("type") == "upload":
+        value = bg.get("value")
+        if isinstance(value, str) and UPLOAD_BACKGROUND_RE.fullmatch(value.strip()):
+            return value.strip().removeprefix("/uploads/")
+    return ""
+
+
+def _remove_replaced_upload(uploads: Path, previous: str, settings: dict) -> None:
+    if previous and previous != _background_upload(settings):
+        try:
+            (uploads / previous).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Could not remove replaced upload: {exc}")
 
 
 def _base_path() -> str:
@@ -64,21 +95,18 @@ def _demo_base_path() -> str:
 
 
 def _known_base_paths() -> tuple[str, ...]:
-    return tuple(path for path in (_demo_base_path(), _base_path()) if path)
+    return tuple(sorted(filter(None, (_demo_base_path(), _base_path())), key=len, reverse=True))
+
+
+def _mount_for(path: str) -> str:
+    return next(
+        (base for base in _known_base_paths() if path == base or path.startswith(base + "/")),
+        "",
+    )
 
 
 def _strip_base_path(path: str) -> str:
-    for base in _known_base_paths():
-        if path == base:
-            return "/"
-        if path.startswith(base + "/"):
-            return path[len(base):] or "/"
-    return path
-
-
-def _is_demo_path(path: str) -> bool:
-    base = _demo_base_path()
-    return bool(base and (path == base or path.startswith(base + "/")))
+    return path[len(_mount_for(path)):] or "/"
 
 
 _USERNAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
@@ -95,7 +123,6 @@ def _parse_credentials() -> dict[str, str] | None:
     Returns {}    → credentials configured but all malformed → fail closed.
     Returns {...} → valid credentials.
     """
-    demo = _parse_demo_credential()
     raw = os.environ.get("KANBAN_CREDENTIALS", "")
     if raw:
         result: dict[str, str] = {}
@@ -105,6 +132,8 @@ def _parse_credentials() -> dict[str, str] | None:
                 print(f"WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
                 continue
             username, password = entry.split(":", 1)
+            if not password:
+                raise ValueError("KANBAN_CREDENTIALS passwords must be nonempty")
             if not username:
                 print("WARNING: empty username in KANBAN_CREDENTIALS entry, skipping")
                 continue
@@ -114,8 +143,6 @@ def _parse_credentials() -> dict[str, str] | None:
             if username in result:
                 print(f"WARNING: duplicate username {username!r} in KANBAN_CREDENTIALS, last entry wins")
             result[username] = password
-        if demo:
-            result[demo[0]] = demo[1]
         return result  # may be empty dict → fail closed
     # backward compat: single credential
     single = os.environ.get("KANBAN_CREDENTIAL", "")
@@ -124,15 +151,12 @@ def _parse_credentials() -> dict[str, str] | None:
             print("WARNING: malformed KANBAN_CREDENTIAL (no colon) — auth disabled, fail closed")
             return {}
         username, password = single.split(":", 1)
+        if not password.strip():
+            raise ValueError("KANBAN_CREDENTIAL password must be nonempty")
         if not username or not _USERNAME_RE.match(username):
             print(f"WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
             return {}
-        credentials = {username: password}
-        if demo:
-            credentials[demo[0]] = demo[1]
-        return credentials
-    if demo:
-        return {demo[0]: demo[1]}
+        return {username: password}
     return None  # no credential vars set → no-auth mode
 
 
@@ -144,10 +168,30 @@ def _parse_demo_credential() -> tuple[str, str] | None:
         print("WARNING: malformed KANBAN_DEMO_CREDENTIAL (no colon), skipping")
         return None
     username, password = raw.split(":", 1)
-    if not username or not _USERNAME_RE.match(username):
-        print("WARNING: invalid username in KANBAN_DEMO_CREDENTIAL, skipping")
+    if not password or not _USERNAME_RE.fullmatch(username):
+        print("WARNING: invalid KANBAN_DEMO_CREDENTIAL, skipping")
         return None
     return username, password
+
+
+def _validate_config() -> None:
+    demo = _parse_demo_credential()
+    demo_path = _demo_base_path()
+    if (demo_path or os.environ.get("KANBAN_DEMO_CREDENTIAL")) and demo is None:
+        raise ValueError("Set a valid KANBAN_DEMO_CREDENTIAL to enable the demo")
+    usernames = list(_parse_credentials() or {})
+    if demo:
+        usernames.append(demo[0])
+    if len({name.casefold() for name in usernames}) != len(usernames):
+        raise ValueError("Board usernames must be distinct, including the demo username")
+    if demo and not os.environ.get("KANBAN_CREDENTIALS"):
+        legacy = Path(os.environ.get("KANBAN_DATA", "data/board.json")).resolve()
+        demo_board = (Path(os.environ.get("KANBAN_DATA_ROOT", "data")) / ".demo" / "board.json").resolve()
+        if legacy.is_relative_to(demo_board.parent):
+            raise ValueError("Demo and private board files must be distinct")
+    if demo_path and demo_path == _base_path():
+        raise ValueError("Demo and private base paths must be distinct")
+    _uploads_root("")
 
 
 def _parse_multipart(data: bytes, boundary: bytes) -> tuple[bytes, str, str]:
@@ -174,9 +218,7 @@ def _parse_multipart(data: bytes, boundary: bytes) -> tuple[bytes, str, str]:
     return first_readable_part or (b"", "application/octet-stream", ".bin")
 
 
-def _uses_per_user_store(username: str) -> bool:
-    if os.environ.get("KANBAN_CREDENTIALS", ""):
-        return True
+def _is_demo(username: str) -> bool:
     demo = _parse_demo_credential()
     return bool(demo and username == demo[0])
 
@@ -185,26 +227,38 @@ class KanbanHandler(BaseHTTPRequestHandler):
     # Override in tests to control where board files land.
     data_root: Path | None = None
 
+    def setup(self) -> None:
+        self.request.settimeout(REQUEST_TIMEOUT)
+        super().setup()
+
     def _request_username(self) -> str | None:
         parsed = urlparse(self.path)
-        if _is_demo_path(parsed.path):
+        mount = _mount_for(parsed.path)
+        if mount and mount == _demo_base_path():
             demo = _parse_demo_credential()
-            return demo[0] if demo else "demo"
+            if demo is None or any(
+                name.casefold() == demo[0].casefold() for name in (_parse_credentials() or {})
+            ):
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Demo unavailable"})
+                return None
+            return demo[0]
         return self._authorized()
 
     def _get_store(self, username: str) -> BoardStore:
-        if username and _uses_per_user_store(username):
+        demo = _is_demo(username)
+        if demo or (username and os.environ.get("KANBAN_CREDENTIALS")):
             root = (self.__class__.data_root or Path(
                 os.environ.get("KANBAN_DATA_ROOT", "data")
             )).resolve()
-            board_path = (root / username / "board.json").resolve()
-            # Defense-in-depth: reject if resolved path escapes root.
-            if not board_path.is_relative_to(root):
+            owner = root / (".demo" if demo else username)
+            board_path = (owner / "board.json").resolve()
+            # Reject symlinks that could alias another board.
+            if board_path != owner / "board.json":
                 raise ValueError("Invalid username")
             cache_key = str(board_path)
             with _store_cache_lock:
                 if cache_key not in _store_cache:
-                    _store_cache[cache_key] = BoardStore(board_path)
+                    _store_cache[cache_key] = BoardStore(board_path, demo=demo)
                 return _store_cache[cache_key]
         # no-auth fallback — honour legacy KANBAN_DATA
         if self.__class__.data_root is not None:
@@ -218,36 +272,58 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return _store_cache[cache_key]
 
     def do_HEAD(self) -> None:
-        username = self._request_username()
-        if username is None:
-            return
-        store = self._get_store(username)
-        parsed = urlparse(self.path)
-        path = _strip_base_path(parsed.path)
-        if path == "/api/board":
-            self._json(HTTPStatus.OK, store.load(), send_body=False)
-            return
-        self._static(path, send_body=False)
+        self._get(send_body=False)
 
     def do_GET(self) -> None:
+        self._get()
+
+    def _get(self, send_body: bool = True) -> None:
+        parsed = urlparse(self.path)
+        path = _strip_base_path(parsed.path)
+        if path == "/healthz":
+            self._json(HTTPStatus.OK, {"ok": True}, send_body=send_body)
+            return
         username = self._request_username()
         if username is None:
             return
         store = self._get_store(username)
-        parsed = urlparse(self.path)
-        path = _strip_base_path(parsed.path)
-        if path == "/api/board":
-            self._json(HTTPStatus.OK, store.load())
+        if path in ("/api/board", "/api/board/export"):
+            self._json(HTTPStatus.OK, store.load(), send_body=send_body, attachment=path.endswith("/export"))
             return
-        self._static(path)
+        self._serve_page(parsed.path, username, send_body=send_body)
+
+    def _serve_page(self, path: str, username: str, send_body: bool = True) -> None:
+        if path in _known_base_paths():
+            self.send_response(HTTPStatus.PERMANENT_REDIRECT)
+            self.send_header("location", quote(path, safe="/") + "/")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self._static(_strip_base_path(path), username, send_body)
 
     def do_POST(self) -> None:
+        if not self._check_origin():
+            return
         username = self._request_username()
         if username is None:
             return
         store = self._get_store(username)
         parsed = urlparse(self.path)
         path = _strip_base_path(parsed.path)
+
+        if path == "/api/board/import":
+            payload = self._payload(MAX_IMPORT_BYTES)
+            uploads = _uploads_root(username)
+            with _upload_lock:
+                previous = _background_upload(store.load()["settings"])
+                settings = payload.get("settings")
+                filename = _background_upload(settings) if isinstance(settings, dict) else ""
+                if filename and not self._has_upload(uploads, filename):
+                    settings["background"].update(type="none", value="")
+                imported = store.import_board(payload)
+                _remove_replaced_upload(uploads, previous, imported["settings"])
+            self._json(HTTPStatus.OK, imported)
+            return
 
         if path == "/api/cards":
             payload = self._payload()
@@ -266,14 +342,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
         if path == "/api/upload":
             content_type = self.headers.get("content-type", "")
-            if not content_type.startswith("multipart/form-data"):
+            if self.headers.get_content_type() != "multipart/form-data":
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "multipart/form-data required"})
                 return
-            length = int(self.headers.get("content-length", "0") or "0")
+            length = self._body_length()
             if length > MAX_UPLOAD_BYTES:
                 self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "File too large (max 10 MB)"})
                 return
-            raw = self.rfile.read(length)
             boundary = None
             for part in content_type.split(";"):
                 part = part.strip()
@@ -282,7 +357,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
             if not boundary:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "Missing boundary"})
                 return
-            file_data, mime, ext = _parse_multipart(raw, boundary.encode())
+            file_data, mime, ext = _parse_multipart(self._read_body(length), boundary.encode())
             if not file_data:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "Empty or unreadable file"})
                 return
@@ -292,11 +367,33 @@ class KanbanHandler(BaseHTTPRequestHandler):
             if not _is_valid_image_bytes(file_data):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "Invalid image file"})
                 return
-            uploads = _uploads_root()
+            uploads = _uploads_root(username)
             filename = uuid.uuid4().hex + ext
             try:
-                uploads.mkdir(parents=True, exist_ok=True)
-                (uploads / filename).write_bytes(file_data)
+                with _upload_lock:
+                    uploads.mkdir(parents=True, exist_ok=True)
+                    files = [entry for entry in uploads.iterdir()
+                             if UPLOAD_BACKGROUND_RE.fullmatch(f"/uploads/{entry.name}")
+                             and not entry.is_symlink() and entry.is_file()]
+                    used = sum(entry.stat().st_size for entry in files)
+                    if len(files) >= MAX_UPLOAD_FILES or used + len(file_data) > MAX_UPLOAD_STORAGE_BYTES:
+                        active = _background_upload(store.load()["settings"])
+                        for entry in files:
+                            if entry.name != active:
+                                entry.unlink()
+                        files = [entry for entry in files if entry.name == active]
+                        used = sum(entry.stat().st_size for entry in files)
+                    if len(files) >= MAX_UPLOAD_FILES or used + len(file_data) > MAX_UPLOAD_STORAGE_BYTES:
+                        self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Upload quota exceeded"})
+                        return
+                    target = uploads / filename
+                    handle = target.open("xb")
+                    try:
+                        with handle:
+                            handle.write(file_data)
+                    except OSError:
+                        target.unlink()
+                        raise
             except OSError:
                 self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not save upload"})
                 return
@@ -306,12 +403,19 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_PATCH(self) -> None:
+        if not self._check_origin():
+            return
         username = self._request_username()
         if username is None:
             return
         store = self._get_store(username)
         parsed = urlparse(self.path)
         path = _strip_base_path(parsed.path)
+        if path == "/api/board/move":
+            changed = store.move_card(self._payload())
+            self._json(HTTPStatus.OK, changed)
+            return
+
         prefix = "/api/cards/"
         if path.startswith(prefix):
             card_id = unquote(path[len(prefix):])
@@ -320,13 +424,23 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/board/settings":
-            settings = store.update_settings(self._payload())
+            payload = self._payload()
+            uploads = _uploads_root(username)
+            with _upload_lock:
+                previous = _background_upload(store.load()["settings"])
+                filename = _background_upload(payload)
+                if filename and not self._has_upload(uploads, filename):
+                    raise ValueError("Background upload is unavailable; upload it again")
+                settings = store.update_settings(payload)
+                _remove_replaced_upload(uploads, previous, settings)
             self._json(HTTPStatus.OK, settings)
             return
 
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_DELETE(self) -> None:
+        if not self._check_origin():
+            return
         username = self._request_username()
         if username is None:
             return
@@ -347,6 +461,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> str | None:
         """Returns username (or '' for no-auth mode) on success; sends 401 and returns None on failure."""
         credentials = _parse_credentials()
+        demo = _parse_demo_credential()
+        if demo and not any(name.casefold() == demo[0].casefold() for name in (credentials or {})):
+            credentials = {**(credentials or {}), demo[0]: demo[1]}
         if credentials is None:
             return ""  # no credential env vars → open access
         # Empty dict means vars were set but all entries were malformed → fail closed.
@@ -363,7 +480,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 if (
                     expected_pass is not None
                     and claimed_user
-                    and secrets.compare_digest(claimed_pass, expected_pass)
+                    and secrets.compare_digest(claimed_pass.encode(), expected_pass.encode())
                 ):
                     return claimed_user
 
@@ -376,29 +493,75 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return None
 
-    def _payload(self) -> dict[str, object]:
-        length = int(self.headers.get("content-length", "0") or "0")
-        if length <= 0:
-            return {}
-        if length > MAX_JSON_BYTES:
+    def _check_origin(self) -> bool:
+        origins = self.headers.get_all("origin", [])
+        expected = os.environ.get("KANBAN_ORIGIN") or f"http://{self.headers.get('host', '')}"
+        if (self.headers.get("sec-fetch-site") == "cross-site"
+                or (origins and [origin.lower() for origin in origins] != [expected.lower()])):
+            self._json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin write rejected"})
+            return False
+        return True
+
+    def _body_length(self) -> int:
+        lengths = self.headers.get_all("content-length", [])
+        if (self.headers.get("transfer-encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]+", lengths[0]) or int(lengths[0]) <= 0):
+            raise ValueError("Positive Content-Length required")
+        return int(lengths[0])
+
+    def _read_body(self, length: int) -> bytes:
+        deadline = monotonic() + REQUEST_TIMEOUT
+        body = bytearray()
+        try:
+            while len(body) < length:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(65536, length - len(body)))
+                if not chunk:
+                    raise ValueError("Incomplete request body")
+                body.extend(chunk)
+        finally:
+            self.connection.settimeout(REQUEST_TIMEOUT)
+        return bytes(body)
+
+    @staticmethod
+    def _has_upload(uploads: Path, filename: str) -> bool:
+        target = uploads / filename
+        return not target.is_symlink() and target.is_file()
+
+    def _payload(self, max_bytes: int = MAX_JSON_BYTES) -> dict[str, object]:
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("application/json required")
+        length = self._body_length()
+        if length > max_bytes:
             raise ValueError("Request body too large")
         try:
-            raw = self.rfile.read(length).decode("utf-8")
-            payload = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            payload = json.loads(self._read_body(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError("Invalid JSON") from exc
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
         return payload
 
-    def _static(self, path: str, send_body: bool = True) -> None:
-        relative = "index.html" if path in {"", "/"} else path.lstrip("/")
-        if relative.startswith("uploads/"):
-            root = _uploads_root()
-            target = (root / relative.removeprefix("uploads/")).resolve()
+    def _static(self, path: str, username: str, send_body: bool = True) -> None:
+        if path.startswith("/uploads/"):
+            if not UPLOAD_BACKGROUND_RE.fullmatch(path):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            root = _uploads_root(username)
+            target = root / path.removeprefix("/uploads/")
+            if target.is_symlink():
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
         else:
             root = STATIC
+            relative = "index.html" if path in {"", "/"} else path.lstrip("/")
             target = (root / relative).resolve()
+            if target.is_relative_to(root / "uploads"):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
         if root not in target.parents and target != root:
             self.send_error(HTTPStatus.FORBIDDEN)
             return
@@ -407,24 +570,34 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return
 
         mime, _ = mimetypes.guess_type(str(target))
-        body = target.read_bytes()
+        try:
+            body = target.read_bytes()
+        except FileNotFoundError:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
         self.send_response(HTTPStatus.OK)
         self.send_header("content-type", mime or "application/octet-stream")
         self.send_header("x-content-type-options", "nosniff")
+        self.send_header("cache-control", "no-store")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         if send_body:
             self.wfile.write(body)
 
-    def _json(self, status: HTTPStatus, body: object | None, send_body: bool = True) -> None:
+    def _json(
+        self, status: HTTPStatus, body: object | None, send_body: bool = True, attachment: bool = False,
+    ) -> None:
+        data = b"" if body is None else json.dumps(body, allow_nan=False).encode("utf-8")
         self.send_response(status)
         if body is None:
             self.send_header("content-length", "0")
             self.end_headers()
             return
-        data = json.dumps(body).encode("utf-8")
         self.send_header("content-type", "application/json")
+        if attachment:
+            self.send_header("content-disposition", 'attachment; filename="kanban-board.json"')
         self.send_header("x-content-type-options", "nosniff")
+        self.send_header("cache-control", "no-store")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
         if send_body:
@@ -433,8 +606,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
-        except KeyError:
+        except CardNotFound:
             self._json(HTTPStatus.NOT_FOUND, {"error": "Card not found"})
+        except BoardQuotaError as exc:
+            self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
         except (ValueError, TypeError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc).strip("'")})
         except Exception as exc:  # e.g. unreadable board file; keep the connection answerable
@@ -443,6 +618,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    try:
+        _validate_config()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     host = os.environ.get("KANBAN_HOST", "127.0.0.1")
     port = int(os.environ.get("KANBAN_PORT", "8080"))
     server = ThreadingHTTPServer((host, port), KanbanHandler)
