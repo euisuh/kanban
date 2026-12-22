@@ -11,7 +11,7 @@ The server is **Python standard library only** — `http.server`, no Flask, no D
 ## Features
 
 - **Drag and drop** — move cards between columns with mouse or touch
-- **Workflow insights** — see active work by busiest stage and a rough forecast based on recent completions, calculated in your browser
+- **Workflow insights** — see the busiest stage, a browser-only Monte Carlo delivery forecast, and how often its historical deadlines were met
 - **Quick-add** — add tasks from the top bar with inline syntax: `Fix login bug @Auth p1 | happens on Safari`
 - **Filters** — search cards by text, filter by project tag or priority
 - **Card detail** — click any card to edit title, notes, project, and priority; auto-saves
@@ -73,7 +73,7 @@ For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a dest
 
 Send `Content-Type: application/json` for card and board bodies, and multipart form data for uploads. Browser writes must come from the board's origin. CLI requests may omit `Origin`.
 
-Errors are JSON `{"error": "..."}`: `400` for invalid input, `403` for a cross-origin write, `404` for an unknown card id, `413` for an upload over 10 MB or over quota, `500` for a server-side failure such as an unreadable board file. Input limits: title 200 characters, notes 10,000, project 64, JSON request body 1 MB; `title`, `notes`, and `project` must be strings.
+Errors are JSON `{"error": "..."}`: `400` for invalid input, `403` for a cross-origin write, `404` for an unknown card ID, `413` for an upload over 10 MB or a request that exceeds a board or upload quota, and `500` for a server-side failure such as an unreadable board file. Input limits: title 200 characters, notes 10,000, project 64, JSON request body 1 MB. The `title`, `notes`, and `project` fields must be strings.
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' localhost:8080/api/cards -d '{"title":"Fix login bug","project":"Auth","priority":1,"column":"todo"}'
@@ -87,10 +87,12 @@ git clone https://github.com/euisuh/kanban.git
 cd kanban
 cp .env.example .env
 # edit .env — set KANBAN_CREDENTIAL=yourname:yourpassword
-docker compose up -d
+docker compose up -d --build
 ```
 
 Open [http://localhost:8097](http://localhost:8097).
+
+Compose prepares ownership of the top-level `./data` directory before starting the server as UID 10001. Board files and uploads stay in that directory across container rebuilds.
 
 ## Running locally (without Docker)
 
@@ -108,8 +110,8 @@ Set options in `.env` (Docker) or the environment (local):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `KANBAN_CREDENTIAL` | — | `username:password` to protect the board. Omit to run without auth. |
-| `KANBAN_CREDENTIALS` | — | Comma-separated `user:pass` pairs for multiple users, each with their own board. |
+| `KANBAN_CREDENTIAL` | — | `username:password` to protect the board. Use a nonempty password. Omit to run without auth. |
+| `KANBAN_CREDENTIALS` | — | Comma-separated `user:pass` pairs with nonempty passwords. Each user gets their own board. |
 | `KANBAN_DEMO_CREDENTIAL` | — | Explicitly opt in with `username:password`. Use a distinct username and a nonempty password. |
 | `KANBAN_HOST` | `127.0.0.1` | Bind address (the Docker image sets `0.0.0.0`). |
 | `KANBAN_PORT` | `8080` | Bind port. |
@@ -121,6 +123,8 @@ Set options in `.env` (Docker) or the environment (local):
 | `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
 
 For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
+
+Demo access is disabled until configured. Demo boards are limited to 200 cards and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota.
 
 Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 100 files or 100 MiB per board. Authenticated uploads are stored under `KANBAN_UPLOADS/.users/<username>/`. For upgrades, re-upload older backgrounds or copy only files with known ownership into the appropriate owner directory. With auth disabled, the single board stores its files directly in the configured upload root.
 
@@ -155,7 +159,7 @@ python -m pytest
 node --test tests/board-flow.test.mjs
 ```
 
-The Python tests require `pytest` and permission to bind localhost. The frontend tests use Node’s built-in test runner. CI runs the suites and a server boot smoke test.
+The Python tests require `pytest` and permission to bind localhost. The frontend tests use Node’s built-in test runner. CI runs both suites, a server boot check, and a fresh Compose build and write check.
 
 ## Nginx (optional)
 
@@ -164,6 +168,8 @@ A sample TLS reverse proxy config is at [`nginx/kanban.conf.example`](nginx/kanb
 ## Workflow insights
 
 Open **Workflow insights** above the board. It counts cards in To Do, In Progress, and In Review, including cards hidden by filters. The busiest stage shows where cards are accumulating. Once at least three current Done cards have a recorded completion within 28 days, the board estimates how long the active work would take to clear at that pace. The estimate assumes no new work and similar throughput. Reopening or deleting a card removes it from the count. Completion dates start recording after upgrade, so existing Done cards enter the calculation when completed again. The browser computes these figures from the board data it already has.
+
+The Monte Carlo forecast samples daily completion counts from those 28 days, including days with zero completions. It shows the earliest deadline that at least 85% of 500 simulations meet, up to 90 days. The historical backtest repeats the simulation at weekly checkpoints over the past eight weeks for today's workload size. It counts how many eligible deadlines were met with the subsequent completions still on the board. A checkpoint needs three prior completions and a deadline that has already elapsed. All calculations stay in the browser, with no additional requests or stored forecast history.
 
 ## Limitations
 

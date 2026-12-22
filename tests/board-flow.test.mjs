@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { flowSummary, mountedPath } from "../app/static/board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath } from "../app/static/board-flow.mjs";
 
 test("API and uploads resolve under the mounted board", () => {
   for (const prefix of ["", "/kanban", "/kanban/demo"]) {
@@ -26,4 +26,35 @@ test("forecast uses recent recorded completions and excludes backlog", () => {
   assert.match(flowSummary(board, now), /At least 3 recorded completions/);
   board.cards.push({ column: "done", completedAt: now - 2 * day });
   assert.match(flowSummary(board, now), /In Progress \(2\).*28 days/);
+});
+
+test("Monte Carlo forecast scores historical deadlines against later completions", () => {
+  const day = 86400;
+  const now = 100 * day;
+  const board = {
+    cards: [
+      { column: "review" }, { column: "backlog" },
+      ...Array.from({ length: 77 }, (_, i) => ({
+        column: "done", completedAt: now - (i + 7.5) * day,
+      })),
+    ],
+  };
+  const result = deliveryForecast(board, now, () => 0.5);
+  assert.match(result, /85%.*within 1 day/);
+  assert.match(result, /7\/8 deadlines met/);
+});
+
+test("Monte Carlo forecast handles sparse data and a deadline beyond the simulation horizon", () => {
+  const day = 86400;
+  const now = 100 * day;
+  const board = { cards: [
+    { column: "todo" },
+    { column: "done", completedAt: now - day },
+    { column: "done", completedAt: now - 2 * day },
+    { column: "done", completedAt: now + day },
+  ] };
+  assert.equal(deliveryForecast(board, now, () => 0), "");
+  board.cards.push({ column: "done", completedAt: now - 3 * day });
+  assert.match(deliveryForecast(board, now, () => 0), /Fewer than 85%.*within 90 days/);
+  assert.match(deliveryForecast(board, now, () => 0), /no eligible past deadlines/);
 });

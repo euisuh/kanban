@@ -19,9 +19,23 @@ jobs:
       - name: Smoke test — server boots and serves the board
         run: |
           KANBAN_PORT=8097 KANBAN_DATA=/tmp/board.json python -m app.server &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
           for _ in $(seq 1 20); do
             curl -fsS http://127.0.0.1:8097/api/board >/dev/null && exit 0
             sleep 0.5
           done
           echo "server did not respond on :8097" >&2
           exit 1
+      - name: Build and write to a fresh Compose bind mount
+        env:
+          KANBAN_ENV_FILE: /dev/null
+        run: |
+          trap 'docker compose down' EXIT
+          test ! -e data
+          docker compose up -d --build
+          test "$(docker compose exec -T kanban id -u)" = 10001
+          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8097/api/board >/dev/null
+          curl --fail-with-body -sS -H 'Content-Type: application/json' \
+            -d '{"title":"Compose smoke test"}' http://127.0.0.1:8097/api/cards
+          docker compose exec -T kanban grep -q 'Compose smoke test' /data/board.json

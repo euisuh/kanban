@@ -54,6 +54,12 @@ def _priority(value: Any) -> int:
 
 
 LIMITS = {"title": 200, "notes": 10_000, "project": 64}
+DEMO_MAX_CARDS = 200
+DEMO_MAX_BYTES = 1024 * 1024
+
+
+class BoardQuotaError(ValueError):
+    pass
 
 
 def _text(value: Any, field: str) -> str:
@@ -88,6 +94,7 @@ def _valid_background_value(bg_type: str, value: str) -> bool:
 @dataclass
 class BoardStore:
     path: Path
+    demo: bool = False
 
     def __post_init__(self) -> None:
         self._lock = RLock()
@@ -110,6 +117,15 @@ class BoardStore:
     def save(self, board: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             board = self._normalized(board)
+            serialized = None
+            if self.demo:
+                serialized = json.dumps(board, indent=2, sort_keys=True) + "\n"
+                size = len(serialized.encode("utf-8"))
+                # Let existing oversized demo boards shrink.
+                if size > DEMO_MAX_BYTES and (
+                    not self.path.exists() or size >= self.path.stat().st_size
+                ):
+                    raise BoardQuotaError(f"Demo board exceeds {DEMO_MAX_BYTES} stored bytes")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
                 prefix=f".{self.path.name}.",
@@ -117,9 +133,12 @@ class BoardStore:
                 dir=str(self.path.parent),
             )
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(board, handle, indent=2, sort_keys=True)
-                    handle.write("\n")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    if serialized is None:
+                        json.dump(board, handle, indent=2, sort_keys=True)
+                        handle.write("\n")
+                    else:
+                        handle.write(serialized)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp_name, self.path)
@@ -140,6 +159,8 @@ class BoardStore:
 
             board = self.load()
             self._require_column(board, column)
+            if self.demo and len(board["cards"]) >= DEMO_MAX_CARDS:
+                raise BoardQuotaError(f"Demo board has reached its {DEMO_MAX_CARDS}-card limit")
             now = int(time.time())
             sort_index = max((card.get("sortIndex", 0) for card in board["cards"] if card["column"] == column), default=-1) + 1
             card = {

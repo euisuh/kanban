@@ -524,6 +524,19 @@ def test_invalid_demo_config_stops_startup(monkeypatch, demo):
         server_module.main()
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("KANBAN_CREDENTIAL", "owner:"),
+    ("KANBAN_CREDENTIAL", "owner:   "),
+    ("KANBAN_CREDENTIALS", "owner:valid,other:"),
+    ("KANBAN_CREDENTIALS", "owner:   ,other:valid"),
+])
+def test_empty_private_password_stops_startup(monkeypatch, key, value):
+    monkeypatch.delenv("KANBAN_CREDENTIALS", raising=False)
+    monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit, match=rf"{key}\b.*nonempty"):
+        server_module.main()
+
+
 @pytest.fixture
 def running_board(tmp_path, monkeypatch):
     for key in ("CREDENTIAL", "CREDENTIALS", "DEMO_CREDENTIAL", "BASE_PATH", "DEMO_BASE_PATH", "ORIGIN"):
@@ -558,6 +571,36 @@ def test_demo_mount_redirects_and_keeps_the_private_board_separate(running_board
     assert request(port, "GET", "/kanban/api/board")[0] == 401
     auth = "Basic " + base64.b64encode(b"owner:password").decode()
     assert all(card["title"] != "Demo only" for card in request(port, "GET", "/api/board", auth=auth)[1]["cards"])
+
+
+def test_demo_card_and_serialized_byte_limits(running_board, monkeypatch, tmp_path):
+    from app import storage
+
+    port = running_board
+    monkeypatch.setenv("KANBAN_CREDENTIAL", "owner:password")
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    monkeypatch.setattr(storage, "DEMO_MAX_CARDS", 2)
+    cards = "/demo/api/cards"
+    status, card = request(port, "POST", cards, {"title": "Demo card", "notes": "📌" * 20})
+    assert status == 201
+    assert request(port, "POST", cards, {"title": "One too many"})[0] == 413
+
+    file = tmp_path / "demo" / "board.json"
+    before = file.read_bytes()
+    monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before))
+    assert request(port, "PATCH", cards + "/" + card["id"], {"notes": "📌" * 21})[0] == 413
+    settings = {"background": {"type": "url", "value": "https://example.org/" + "a" * 100}}
+    assert request(port, "PATCH", "/demo/api/board/settings", settings)[0] == 413
+    assert file.read_bytes() == before
+
+    monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before) - 1)
+    assert request(port, "DELETE", cards + "/" + card["id"])[0] == 204
+    assert len(file.read_bytes()) < len(before) - 1
+
+    auth = "Basic " + base64.b64encode(b"owner:password").decode()
+    for title in ("Private one", "Private two"):
+        assert request(port, "POST", "/api/cards", {"title": title, "notes": "x" * 2000}, auth)[0] == 201
 
 
 def raw_request(port, method, path, headers, body=None):

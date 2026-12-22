@@ -1,4 +1,4 @@
-import { flowSummary, mountedPath } from "./board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath } from "./board-flow.mjs";
 
 /* ============================================================
    Kanban — Triage design system, vanilla JS
@@ -225,6 +225,17 @@ function renderCard(card) {
   return node;
 }
 
+const forecastEl = document.getElementById("delivery-forecast");
+const flowDetails = forecastEl.closest("details");
+
+function renderForecast() {
+  if (!flowDetails.open) return;
+  forecastEl.textContent = deliveryForecast(board);
+  forecastEl.hidden = !forecastEl.textContent;
+}
+
+flowDetails.addEventListener("toggle", renderForecast);
+
 function render() {
   renderProjFilterChips();
   renderPriFilterChips();
@@ -233,6 +244,7 @@ function render() {
   clearBtn.hidden = !anyFilter;
 
   document.getElementById("flow-summary").textContent = flowSummary(board);
+  renderForecast();
   boardEl.replaceChildren();
 
   for (const col of board.columns) {

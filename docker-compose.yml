@@ -1,6 +1,16 @@
 services:
+  data-init:
+    build: .
+    user: "0:0"
+    command: ["chown", "kanban:kanban", "/data"]
+    volumes:
+      - ./data:/data
+
   kanban:
     build: .
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
     container_name: kanban
     restart: unless-stopped
     ports:
@@ -8,7 +18,7 @@ services:
     volumes:
       - ./data:/data
     env_file:
-      - .env
+      - ${KANBAN_ENV_FILE:-.env}
     environment:
       KANBAN_DATA_ROOT: /data
       KANBAN_DATA: /data/board.json

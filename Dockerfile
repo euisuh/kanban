@@ -10,7 +10,7 @@ WORKDIR /app
 
 COPY app ./app
 
-RUN useradd --create-home --uid 10001 kanban \
+RUN useradd --create-home --uid 10001 --user-group kanban \
     && mkdir -p /data \
     && chown -R kanban:kanban /data /app
 

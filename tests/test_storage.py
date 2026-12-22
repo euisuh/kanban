@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from app.storage import BoardStore
+from app import storage
+from app.storage import BoardQuotaError, BoardStore
 
 
 def test_store_creates_default_board(tmp_path: Path) -> None:
@@ -13,6 +14,22 @@ def test_store_creates_default_board(tmp_path: Path) -> None:
     assert [column["id"] for column in board["columns"]] == ["backlog", "todo", "doing", "review", "done"]
     assert board["cards"][0]["title"] == "Make the board yours"
     assert (tmp_path / "board.json").exists()
+
+
+def test_demo_limits_preserve_existing_data_and_allow_shrinking(tmp_path, monkeypatch):
+    path = tmp_path / "board.json"
+    store = BoardStore(path, demo=True)
+    monkeypatch.setattr(storage, "DEMO_MAX_CARDS", 2)
+    card = store.create_card("Demo", "📌" * 20, "todo")
+    before = path.read_bytes()
+    with pytest.raises(BoardQuotaError, match="card limit"):
+        store.create_card("Extra", "", "todo")
+    monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before) - 1)
+    with pytest.raises(BoardQuotaError, match="stored bytes"):
+        store.update_card(card["id"], {"notes": "📌" * 21})
+    assert path.read_bytes() == before
+    store.delete_card(card["id"])
+    assert path.stat().st_size < len(before) - 1
 
 
 def test_card_lifecycle_persists(tmp_path: Path) -> None:

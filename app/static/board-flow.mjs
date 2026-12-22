@@ -2,9 +2,61 @@ export function mountedPath(path, base) {
   return new URL(path.replace(/^\/+/, ""), base).href;
 }
 
+const DAY = 86400;
+const LOOKBACK = 28;
+const HORIZON = 90;
+const TRIALS = 500;
+const ACTIVE_STAGES = ["todo", "doing", "review"];
+
+function deliveryDays(throughput, active, random) {
+  if (throughput.reduce((sum, count) => sum + count, 0) < 3) return null;
+
+  const outcomes = [];
+  for (let trial = 0; trial < TRIALS; trial++) {
+    let remaining = active;
+    let days = 0;
+    while (days < HORIZON && remaining > 0) {
+      remaining -= throughput[Math.floor(random() * throughput.length)];
+      days++;
+    }
+    outcomes.push(remaining > 0 ? Infinity : days);
+  }
+  outcomes.sort((a, b) => a - b);
+  return outcomes[Math.ceil(TRIALS * 0.85) - 1];
+}
+
+export function deliveryForecast(board, now = Date.now() / 1000, random = Math.random) {
+  const active = board.cards.filter(({ column }) => ACTIVE_STAGES.includes(column)).length;
+  if (!active) return "";
+
+  const daily = Array(LOOKBACK + 56).fill(0);
+  for (const { column, completedAt } of board.cards) {
+    if (column !== "done" || !Number.isFinite(completedAt) || completedAt > now || completedAt <= 0) continue;
+    const age = Math.floor((now - completedAt) / DAY);
+    if (age < daily.length) daily[age]++;
+  }
+  const days = deliveryDays(daily.slice(0, LOOKBACK), active, random);
+  if (days === null) return "";
+
+  let met = 0;
+  let evaluated = 0;
+  for (let age = 7; age <= 56; age += 7) {
+    const predicted = deliveryDays(daily.slice(age, age + LOOKBACK), active, random);
+    if (predicted === null || predicted > age) continue;
+    evaluated++;
+    const actual = daily.slice(age - predicted, age).reduce((sum, count) => sum + count, 0);
+    if (actual >= active) met++;
+  }
+  const estimate = Number.isFinite(days)
+    ? `85% of simulations clear active work within ${days} ${days === 1 ? "day" : "days"}.`
+    : "Fewer than 85% of trials finished within 90 days.";
+  const backtest = evaluated ? `${met}/${evaluated} deadlines met in the historical backtest.`
+    : "The historical backtest found no eligible past deadlines.";
+  return `${estimate} ${backtest}`;
+}
+
 export function flowSummary(board, now = Date.now() / 1000) {
-  const day = 86400;
-  const activeStages = board.columns.filter(({ id }) => ["todo", "doing", "review"].includes(id));
+  const activeStages = board.columns.filter(({ id }) => ACTIVE_STAGES.includes(id));
   const stageCounts = activeStages.map(({ id, title }) => ({
     title,
     count: board.cards.filter((card) => card.column === id).length,
@@ -13,7 +65,7 @@ export function flowSummary(board, now = Date.now() / 1000) {
   const busiest = Math.max(0, ...stageCounts.map(({ count }) => count));
   const crowded = stageCounts.filter(({ count }) => count === busiest).map(({ title }) => title);
   const completed = board.cards.filter(({ completedAt, column }) =>
-    column === "done" && completedAt > now - 28 * day && completedAt <= now
+    column === "done" && completedAt > now - LOOKBACK * DAY && completedAt <= now
   ).length;
   const baseline = `${active} active · ${completed} completed in the past 28 days.`;
   if (!active) return baseline;

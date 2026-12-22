@@ -16,7 +16,7 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import quote, unquote, urlparse
 
-from .storage import BoardStore, UPLOAD_BACKGROUND_RE
+from .storage import BoardQuotaError, BoardStore, UPLOAD_BACKGROUND_RE
 
 
 ROOT = Path(__file__).resolve().parent
@@ -114,6 +114,8 @@ def _parse_credentials() -> dict[str, str] | None:
                 print(f"WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
                 continue
             username, password = entry.split(":", 1)
+            if not password:
+                raise ValueError("KANBAN_CREDENTIALS passwords must be nonempty")
             if not username:
                 print("WARNING: empty username in KANBAN_CREDENTIALS entry, skipping")
                 continue
@@ -131,6 +133,8 @@ def _parse_credentials() -> dict[str, str] | None:
             print("WARNING: malformed KANBAN_CREDENTIAL (no colon) — auth disabled, fail closed")
             return {}
         username, password = single.split(":", 1)
+        if not password.strip():
+            raise ValueError("KANBAN_CREDENTIAL password must be nonempty")
         if not username or not _USERNAME_RE.match(username):
             print(f"WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
             return {}
@@ -236,7 +240,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
             cache_key = str(board_path)
             with _store_cache_lock:
                 if cache_key not in _store_cache:
-                    _store_cache[cache_key] = BoardStore(board_path)
+                    demo = _parse_demo_credential()
+                    _store_cache[cache_key] = BoardStore(board_path, demo=bool(demo and username == demo[0]))
                 return _store_cache[cache_key]
         # no-auth fallback — honour legacy KANBAN_DATA
         if self.__class__.data_root is not None:
@@ -546,6 +551,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except KeyError:
             self._json(HTTPStatus.NOT_FOUND, {"error": "Card not found"})
+        except BoardQuotaError as exc:
+            self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
         except (ValueError, TypeError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc).strip("'")})
         except Exception as exc:  # e.g. unreadable board file; keep the connection answerable
