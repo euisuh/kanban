@@ -33,22 +33,39 @@ function projectColor(name) {
 
 // ── API ───────────────────────────────────────────────────────
 
-async function api(path, options = {}) {
-  const res = await fetch(mountedPath(path, document.baseURI), {
-    headers: { "content-type": "application/json" },
-    ...options,
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || res.statusText);
+let pendingWrites = 0;
+let writeGeneration = 0;
+
+async function api(path, { headers, ...options } = {}) {
+  if (options.method) {
+    pendingWrites++;
+    writeGeneration++;
   }
-  if (res.status === 204) return null;
-  return res.json();
+  try {
+    const res = await fetch(mountedPath(path, document.baseURI), {
+      ...options,
+      headers: { "content-type": "application/json", ...headers },
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({ error: res.statusText }));
+      throw Object.assign(new Error(body.error || res.statusText), { status: res.status });
+    }
+    if (res.status === 204) return null;
+    const body = await res.json();
+    if (path === "/api/board") {
+      return { body, etag: res.headers.get("etag"), demo: res.headers.has("x-kanban-demo") };
+    }
+    return body;
+  } finally {
+    if (options.method) pendingWrites--;
+  }
 }
 
 // ── State ─────────────────────────────────────────────────────
 
 let board = { settings: { background: { type: "none", value: "", fit: "cover" } }, columns: [], cards: [] };
+let boardTag = null;
+let demoBoard = false;
 let dragId = null;
 let movePending = false;
 let dropInfo = null;   // { colId, beforeId, index }
@@ -460,9 +477,10 @@ function beginDrag(e, cardId, fromGrip) {
 
 // ── CRUD ──────────────────────────────────────────────────────
 
-async function updateCard(id, patch, shouldRender = true) {
+async function updateCard(id, patch, shouldRender = true, etag = null) {
   const updated = await api(`/api/cards/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    headers: etag ? { "If-Match": etag } : {},
     body: JSON.stringify(patch),
   });
   board.cards = board.cards.map((c) => (c.id === id ? updated : c));
@@ -556,6 +574,8 @@ const modalSave     = document.getElementById("modal-save");
 const modalDelete   = document.getElementById("modal-delete");
 
 let modalDraft = null;
+let modalBase = null;
+let modalTag = null;
 let modalRevision = 0;
 
 function openModal(cardId) {
@@ -563,6 +583,8 @@ function openModal(cardId) {
   if (!card) return;
   activeCardId = cardId;
   modalDraft = { ...card };
+  modalBase = card;
+  modalTag = boardTag;
   modalRevision++;
 
   modalColumn.replaceChildren(...board.columns.map((col) => new Option(col.title, col.id)));
@@ -621,25 +643,48 @@ function closeModal() {
   boardEl.querySelector(`.card[data-id="${CSS.escape(activeCardId)}"] .title`)?.focus();
   activeCardId = null;
   modalDraft = null;
+  modalBase = null;
   modalRevision++;
 }
 
 async function saveModal() {
-  if (!modalDraft || !activeCardId) return;
+  if (!modalDraft || !activeCardId || modalSave.disabled) return;
   const revision = modalRevision;
-  const title = modalTitle.value.trim() || "Untitled";
-  const notes = modalNotes.value;
+  const id = activeCardId;
+  const base = modalBase;
+  const fields = {
+    title: modalTitle.value.trim() || "Untitled",
+    notes: modalNotes.value.trim(),
+    project: modalDraft.project || "",
+    priority: modalDraft.priority,
+    column: modalColumn.value,
+  };
+  const patch = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== base[key]));
+  if (!Object.keys(patch).length) {
+    closeModal();
+    return;
+  }
+  modalSave.disabled = true;
   try {
-    await updateCard(activeCardId, {
-      title,
-      notes,
-      project:  modalDraft.project || "",
-      priority: modalDraft.priority,
-      ...(modalColumn.value !== modalDraft.column ? { column: modalColumn.value } : {}),
-    });
+    try {
+      await updateCard(id, patch, true, modalTag);
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      const { body, etag } = await api("/api/board");
+      if (revision !== modalRevision) return;
+      const latest = body.cards.find((card) => card.id === id);
+      if (!latest) throw new Error("This card was deleted. Your draft is still open.");
+      const conflicts = Object.keys(patch).filter((key) => latest[key] !== base[key] && latest[key] !== patch[key]);
+      if (conflicts.length && !window.confirm(
+        `Another editor changed: ${conflicts.join(", ")}. Apply your changes anyway?`
+      )) return;
+      await updateCard(id, patch, true, etag);
+    }
     if (revision === modalRevision) closeModal();
   } catch (err) {
     showToast(err.message);
+  } finally {
+    modalSave.disabled = false;
   }
 }
 
@@ -722,6 +767,7 @@ function renderBgPanel() {
   modesDiv.className = "bg-modes";
 
   for (const m of modes) {
+    if (demoBoard && m.id === "url") continue;
     const btn = document.createElement("button");
     btn.className = "bg-mode";
     btn.type = "button";
@@ -942,7 +988,8 @@ importFile.addEventListener("change", async () => {
   const revision = bgRevision;
   importButton.disabled = true;
   try {
-    if (file.size > 16 * 1024 * 1024) throw new Error("Backup exceeds 16 MiB");
+    const limit = demoBoard ? 1 : 16;
+    if (file.size > limit * 1024 * 1024) throw new Error(`Backup exceeds ${limit} MiB`);
     board = await api("/api/board/import", { method: "POST", body: await file.text() });
     applyBg(board.settings);
     render();
@@ -1088,12 +1135,52 @@ function cssUrl(str) {
 // ── Boot ──────────────────────────────────────────────────────
 
 async function boot() {
-  board = await api("/api/board");
-  if (board.settings) applyBg(board.settings);
+  await refreshBoard();
+  connectEvents();
+}
 
-  // apply saved theme if stored in board settings (optional extension)
-  // Default is light from html attr
+let refreshTimer;
+function scheduleRefresh(delay = 0) {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refreshBoard().catch(() => scheduleRefresh(3000));
+  }, delay);
+}
+
+async function refreshBoard() {
+  const generation = writeGeneration;
+  const previousTag = boardTag;
+  if (pendingWrites || dragState || !bgOverlay.hidden) {
+    scheduleRefresh(250);
+    return;
+  }
+  const snapshot = await api("/api/board");
+  if (generation !== writeGeneration || previousTag !== boardTag || dragState || !bgOverlay.hidden) {
+    scheduleRefresh(250);
+    return;
+  }
+  if (snapshot.etag === boardTag) return;
+  board = snapshot.body;
+  boardTag = snapshot.etag;
+  demoBoard = snapshot.demo;
+  applyBg(board.settings);
+  const focusedCard = document.activeElement?.closest(".card");
   render();
+  if (focusedCard) boardEl.querySelector(`.card[data-id="${CSS.escape(focusedCard.dataset.id)}"] .title`)?.focus();
+}
+
+function connectEvents() {
+  const events = new EventSource(mountedPath(`/api/events?${boardTag.slice(1, -1)}`, document.baseURI));
+  events.onmessage = ({ data }) => {
+    if (`"${data}"` !== boardTag) scheduleRefresh();
+  };
+  events.onerror = () => {
+    if (events.readyState === EventSource.CLOSED) {
+      scheduleRefresh();
+      setTimeout(connectEvents, 3000);
+    }
+  };
 }
 
 boot().catch((err) => {

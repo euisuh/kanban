@@ -5,6 +5,8 @@
 3. Populate the demo using public sample tasks. Export its JSON to a file outside the application's data directory, such as `/srv/kanban/demo-seed.json`. Use a preset background so the seed has no dependency on uploaded files.
 4. Schedule the seed restore against the loopback demo endpoint. This uses the same atomic board import as the UI and leaves the private board accessible throughout the reset.
 
+Demo imports are capped at 1 MiB and 200 cards. Use a preset or an uploaded image for the demo background. The demo rejects remote image URLs and its Content Security Policy limits images to the same origin and local data previews.
+
 Example crontab entry, with host-local paths and port:
 
 ```cron

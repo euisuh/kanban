@@ -12,11 +12,11 @@ import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from time import monotonic
 from urllib.parse import quote, unquote, urlparse
 
-from .storage import BoardQuotaError, BoardStore, CardNotFound, UPLOAD_BACKGROUND_RE
+from .storage import BoardConflict, BoardQuotaError, BoardStore, CardNotFound, DEMO_MAX_BYTES, UPLOAD_BACKGROUND_RE
 
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +29,8 @@ MAX_UPLOAD_FILES = 100
 REQUEST_TIMEOUT = 10  # seconds
 MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
 MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
+MAX_REQUESTS = 32
+_event_slots = BoundedSemaphore(8)
 
 _MIME_TO_EXT = {
     "image/jpeg": ".jpg",
@@ -50,13 +52,17 @@ def _is_valid_image_bytes(data: bytes) -> bool:
     return False
 
 
+class UploadConfigurationError(RuntimeError):
+    pass
+
+
 def _uploads_root(username: str) -> Path:
     root = Path(os.environ.get("KANBAN_UPLOADS", DEFAULT_UPLOADS)).resolve()
     if root.is_relative_to(STATIC):
-        raise ValueError("Upload storage must be outside the static directory")
+        raise UploadConfigurationError("Upload storage must be outside the static directory")
     owner = root / ".demo" if _is_demo(username) else (root / ".users" / username if username else root)
     if owner.resolve() != owner:
-        raise ValueError("Upload storage may not use symlinked owner directories")
+        raise UploadConfigurationError("Upload storage may not use symlinked owner directories")
     return owner
 
 
@@ -223,9 +229,38 @@ def _is_demo(username: str) -> bool:
     return bool(demo and username == demo[0])
 
 
+class KanbanServer(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        self._request_slots = BoundedSemaphore(MAX_REQUESTS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._request_slots.acquire(blocking=False):
+            try:
+                request.setblocking(False)
+                request.send(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_slots.release()
+
+
 class KanbanHandler(BaseHTTPRequestHandler):
     # Override in tests to control where board files land.
     data_root: Path | None = None
+    demo_request = False
 
     def setup(self) -> None:
         self.request.settimeout(REQUEST_TIMEOUT)
@@ -241,8 +276,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
             ):
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Demo unavailable"})
                 return None
+            self.demo_request = True
             return demo[0]
-        return self._authorized()
+        username = self._authorized()
+        self.demo_request = username is not None and _is_demo(username)
+        return username
 
     def _get_store(self, username: str) -> BoardStore:
         demo = _is_demo(username)
@@ -288,9 +326,40 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return
         store = self._get_store(username)
         if path in ("/api/board", "/api/board/export"):
-            self._json(HTTPStatus.OK, store.load(), send_body=send_body, attachment=path.endswith("/export"))
+            board = store.load()
+            revision = board.pop("revision")
+            board.pop("cardRevisions")
+            self._json(HTTPStatus.OK, board, send_body=send_body, attachment=path.endswith("/export"),
+                       etag=f'"{revision}"')
+            return
+        if path == "/api/events" and send_body:
+            self._events(store, parsed.query)
             return
         self._serve_page(parsed.path, username, send_body=send_body)
+
+    def _events(self, store: BoardStore, initial_revision: str) -> None:
+        if not _event_slots.acquire(blocking=False):
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Live sync is busy"})
+            return
+        try:
+            last_seen = self.headers.get("Last-Event-ID", initial_revision)
+            revision = store.wait_for_revision(last_seen, timeout=15)
+            event = "retry: 1000\n"
+            if str(revision) != last_seen:
+                event += f"id: {revision}\ndata: {revision}\n"
+            body = (event + "\n").encode("ascii")
+            self.send_response(HTTPStatus.OK)
+            self._security_headers()
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("cache-control", "no-store")
+            self.send_header("x-accel-buffering", "no")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            self.close_connection = True
+        finally:
+            _event_slots.release()
 
     def _serve_page(self, path: str, username: str, send_body: bool = True) -> None:
         if path in _known_base_paths():
@@ -312,7 +381,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
         path = _strip_base_path(parsed.path)
 
         if path == "/api/board/import":
-            payload = self._payload(MAX_IMPORT_BYTES)
+            payload = self._payload(DEMO_MAX_BYTES if store.demo else MAX_IMPORT_BYTES, quota=store.demo)
             uploads = _uploads_root(username)
             with _upload_lock:
                 previous = _background_upload(store.load()["settings"])
@@ -322,6 +391,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                     settings["background"].update(type="none", value="")
                 imported = store.import_board(payload)
                 _remove_replaced_upload(uploads, previous, imported["settings"])
+            imported.pop("revision")
+            imported.pop("cardRevisions")
             self._json(HTTPStatus.OK, imported)
             return
 
@@ -419,7 +490,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
         prefix = "/api/cards/"
         if path.startswith(prefix):
             card_id = unquote(path[len(prefix):])
-            card = store.update_card(card_id, self._payload())
+            card = store.update_card(card_id, self._payload(), if_match=self.headers.get("If-Match"))
             self._json(HTTPStatus.OK, card)
             return
 
@@ -454,9 +525,6 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return
 
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
-
-    def log_message(self, fmt: str, *args: object) -> None:
-        print("%s - %s" % (self.address_string(), fmt % args))
 
     def _authorized(self) -> str | None:
         """Returns username (or '' for no-auth mode) on success; sends 401 and returns None on failure."""
@@ -531,12 +599,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
         target = uploads / filename
         return not target.is_symlink() and target.is_file()
 
-    def _payload(self, max_bytes: int = MAX_JSON_BYTES) -> dict[str, object]:
+    def _payload(self, max_bytes: int = MAX_JSON_BYTES, *, quota: bool = False) -> dict[str, object]:
         if self.headers.get_content_type() != "application/json":
             raise ValueError("application/json required")
         length = self._body_length()
         if length > max_bytes:
-            raise ValueError("Request body too large")
+            error = BoardQuotaError if quota else ValueError
+            raise error("Request body too large")
         try:
             payload = json.loads(self._read_body(length).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -577,18 +646,33 @@ class KanbanHandler(BaseHTTPRequestHandler):
             return
         self.send_response(HTTPStatus.OK)
         self.send_header("content-type", mime or "application/octet-stream")
-        self.send_header("x-content-type-options", "nosniff")
+        self._security_headers()
         self.send_header("cache-control", "no-store")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         if send_body:
             self.wfile.write(body)
 
+    def _security_headers(self) -> None:
+        images = "'self' data:" if self.demo_request else "'self' https: data:"
+        self.send_header("x-content-type-options", "nosniff")
+        self.send_header("x-frame-options", "DENY")
+        self.send_header("content-security-policy",
+                         f"frame-ancestors 'none'; default-src 'self'; img-src {images}; "
+                         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                         "font-src 'self' https://fonts.gstatic.com")
+
     def _json(
         self, status: HTTPStatus, body: object | None, send_body: bool = True, attachment: bool = False,
+        etag: str | None = None,
     ) -> None:
         data = b"" if body is None else json.dumps(body, allow_nan=False).encode("utf-8")
         self.send_response(status)
+        self._security_headers()
+        if etag is not None:
+            self.send_header("etag", etag)
+            if self.demo_request:
+                self.send_header("x-kanban-demo", "1")
         if body is None:
             self.send_header("content-length", "0")
             self.end_headers()
@@ -596,7 +680,6 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         if attachment:
             self.send_header("content-disposition", 'attachment; filename="kanban-board.json"')
-        self.send_header("x-content-type-options", "nosniff")
         self.send_header("cache-control", "no-store")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
@@ -608,6 +691,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except CardNotFound:
             self._json(HTTPStatus.NOT_FOUND, {"error": "Card not found"})
+        except BoardConflict as exc:
+            self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except BoardQuotaError as exc:
             self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
         except (ValueError, TypeError) as exc:
@@ -620,11 +705,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
 def main() -> None:
     try:
         _validate_config()
-    except ValueError as exc:
+    except (ValueError, UploadConfigurationError) as exc:
         raise SystemExit(str(exc)) from exc
     host = os.environ.get("KANBAN_HOST", "127.0.0.1")
     port = int(os.environ.get("KANBAN_PORT", "8080"))
-    server = ThreadingHTTPServer((host, port), KanbanHandler)
+    server = KanbanServer((host, port), KanbanHandler)
     print(f"Kanban running at http://{host}:{port}")
     server.serve_forever()
 

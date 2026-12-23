@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from app import server as server_module
-from app.server import KanbanHandler
+from app.server import KanbanHandler, KanbanServer
 
 
 class HandlerForTest(KanbanHandler):
@@ -73,7 +73,7 @@ def request(port: int, method: str, path: str, body: dict[str, Any] | None = Non
 
 def _start(tmp_path: Path) -> tuple[ThreadingHTTPServer, threading.Thread, int]:
     HandlerForTest.data_root = tmp_path
-    server = ThreadingHTTPServer(("127.0.0.1", 0), HandlerForTest)
+    server = KanbanServer(("127.0.0.1", 0), HandlerForTest)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     port = server.server_address[1]
@@ -593,7 +593,7 @@ def test_demo_card_and_serialized_byte_limits(running_board, monkeypatch, tmp_pa
     before = file.read_bytes()
     monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before))
     assert request(port, "PATCH", cards + "/" + card["id"], {"notes": "📌" * 21})[0] == 413
-    settings = {"background": {"type": "url", "value": "https://example.org/" + "a" * 100}}
+    settings = {"background": {"type": "preset", "value": "a" * 32}}
     assert request(port, "PATCH", "/demo/api/board/settings", settings)[0] == 413
     assert file.read_bytes() == before
 
@@ -852,3 +852,98 @@ def test_cli_import_markdown(running_board, tmp_path):
     assert [(card["title"], card["column"]) for card in board["cards"][1:]] == [
         ("Open task", "backlog"), ("Finished task", "done"),
     ]
+
+
+def test_card_patch_rejects_stale_board_etag(running_board):
+    port = running_board
+    with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+        conn.request("GET", "/api/board")
+        response = conn.getresponse()
+        tag = response.getheader("ETag")
+        response.read()
+    assert tag == '"1"'
+    # Creating a different card does not invalidate the editor's base.
+    assert request(port, "POST", "/api/cards", {"title": "Another card"})[0] == 201
+    headers = {"Content-Type": "application/json", "If-Match": tag}
+    path = "/api/cards/welcome"
+    assert raw_request(port, "PATCH", path, headers, '{"notes":"Laptop edit"}')[0] == 200
+    assert raw_request(port, "PATCH", path, headers, '{"notes":"Stale phone edit"}')[0] == 409
+    board = request(port, "GET", "/api/board")[1]
+    assert next(card["notes"] for card in board["cards"] if card["id"] == "welcome") == "Laptop edit"
+
+
+def test_events_deliver_new_revision(running_board):
+    port = running_board
+    assert request(port, "GET", "/api/board")[0] == 200
+    with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+        conn.request("GET", "/api/events", headers={"Last-Event-ID": "1"})
+        assert request(port, "POST", "/api/cards", {"title": "Live update"})[0] == 201
+        response = conn.getresponse()
+        assert response.getheader("Content-Type") == "text/event-stream"
+        assert b"id: 2\ndata: 2\n\n" in response.read()
+
+
+def test_frame_headers_and_demo_background_policy(running_board, monkeypatch, tmp_path):
+    port = running_board
+    monkeypatch.setenv("KANBAN_CREDENTIAL", "owner:password")
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    for path in ("/", "/api/board", "/demo/", "/demo/api/board"):
+        with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+            auth = "Basic " + base64.b64encode(b"owner:password").decode()
+            conn.request("GET", path, headers={"Authorization": auth} if not path.startswith("/demo") else {})
+            response = conn.getresponse()
+            assert response.status == 200
+            assert response.getheader("X-Frame-Options") == "DENY"
+            csp = response.getheader("Content-Security-Policy")
+            assert "frame-ancestors 'none'" in csp.split("; ")
+            images = "img-src 'self' data:" if path.startswith("/demo") else "img-src 'self' https: data:"
+            assert images in csp.split("; ")
+            response.read()
+
+    backup = request(port, "GET", "/demo/api/board")[1]
+    settings = {"background": {"type": "url", "value": "https://example.com/demo.png"}}
+    assert request(port, "PATCH", "/demo/api/board/settings", settings)[0] == 400
+    assert request(port, "POST", "/demo/api/board/import", {**backup, "settings": settings})[0] == 400
+    (tmp_path / ".demo" / "board.json").write_text(json.dumps({**backup, "settings": settings}))
+    assert request(port, "GET", "/demo/api/board")[1]["settings"]["background"]["type"] == "none"
+
+
+@pytest.mark.parametrize("card_id", [".", "..", "a/b", "a" * 65])
+def test_backup_rejects_unsafe_card_ids(running_board, card_id):
+    status, backup = request(running_board, "GET", "/api/board")
+    assert status == 200
+    backup["cards"][0]["id"] = card_id
+    assert request(running_board, "POST", "/api/board/import", backup)[0] == 400
+
+
+def test_demo_import_enforces_size_before_reading(running_board, monkeypatch):
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    headers = {"Content-Type": "application/json", "Content-Length": str(1024 * 1024 + 1)}
+    assert raw_request(running_board, "POST", "/demo/api/board/import", headers)[0] == 413
+
+
+def test_server_caps_concurrent_requests(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(server_module, "MAX_REQUESTS", 1)
+    server, thread, port = _start(tmp_path)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as held:
+            held.sendall(b"GET /healthz HTTP/1.0\r\n")
+            assert request(port, "GET", "/healthz")[0] == 503
+            held.sendall(b"\r\n")
+            response = http.client.HTTPResponse(held)
+            response.begin()
+            assert response.status == 200
+            response.read()
+    finally:
+        _stop(server, thread)
+
+
+@pytest.mark.parametrize("scrim", ["1e999", "NaN", "-Infinity"])
+def test_nonfinite_scrim_is_invalid_input(running_board, scrim):
+    body = '{"background":{"scrim":' + scrim + '}}'
+    headers = {"Content-Type": "application/json"}
+    assert raw_request(running_board, "PATCH", "/api/board/settings", headers, body)[0] == 400

@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from app import storage
-from app.storage import BoardQuotaError, BoardStore
+from app.storage import BoardConflict, BoardQuotaError, BoardStore
 
 
 def test_store_creates_default_board(tmp_path: Path) -> None:
@@ -13,6 +13,17 @@ def test_store_creates_default_board(tmp_path: Path) -> None:
 
     assert [column["id"] for column in board["columns"]] == ["backlog", "todo", "doing", "review", "done"]
     assert board["cards"][0]["title"] == "Make the board yours"
+
+
+def test_card_conflict_survives_reopening_store(tmp_path):
+    path = tmp_path / "board.json"
+    store = BoardStore(path)
+    base = store.load()["revision"]
+    store.update_card("welcome", {"notes": "Saved"}, if_match=f'"{base}"')
+    reopened = BoardStore(path)
+    with pytest.raises(BoardConflict):
+        reopened.update_card("welcome", {"notes": "Stale"}, if_match=f'"{base}"')
+    assert reopened.load()["cards"][0]["notes"] == "Saved"
     assert (tmp_path / "board.json").exists()
 
 

@@ -15,9 +15,10 @@ The server is **Python standard library only** — `http.server`, no Flask, no D
 - **Quick-add** — add tasks from the top bar with inline syntax: `Fix login bug @Auth p1 | happens on Safari`
 - **Filters** — search cards by text, filter by project tag or priority
 - **Card detail** — click any card to edit its title, notes, project, and priority
+- **Live sync** — updates appear across tabs and devices on the same board. Concurrent edits to different fields merge, and overlapping edits ask before overwriting.
 - **Board backup** — export or restore a JSON backup from Board settings
 - **Keyboard** — press `/` to search, `n` to quick-add, and `Escape` to dismiss a dialog or cancel a drag
-- **Custom background** — set a background image from a URL or file upload
+- **Custom background** — set a background image from an HTTPS URL or file upload. Demo boards support presets and uploads.
 - **Mobile-friendly** — responsive layout, touch drag, swipe to switch columns
 - **Optional auth** — protect the board with HTTP Basic Auth via one environment variable
 - **Per-user boards** — each authenticated user gets their own `board.json`
@@ -64,8 +65,9 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
+| `GET` | `/api/events` | Server-sent board revision notifications |
 | `GET` | `/api/board/export` | Download board JSON |
-| `POST` | `/api/board/import` | Replace the board with a JSON backup, up to 16 MiB |
+| `POST` | `/api/board/import` | Replace the board with a JSON backup, up to 16 MiB (1 MiB for demo) |
 | `GET` | `/healthz` | Check whether the server is responding, without auth |
 | `POST` | `/api/cards` | Create a card |
 | `PATCH` | `/api/cards/<id>` | Update title, notes, project, priority, column, order |
@@ -75,6 +77,8 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | `POST` | `/api/upload` | Upload a background image (multipart) |
 
 For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a destination card ID to insert before it, or `null` to append. The response contains position updates for cards changed in that write. A stale destination card rejects the entire move.
+
+For conditional card edits, send the quoted `ETag` from `GET /api/board` as `If-Match` on the card PATCH. If that card changed after the observed revision, the server returns `409`. Clients can fetch the current board and retry against its ETag. Existing clients can omit the header for an unconditional update. The event endpoint sends the revision as the event ID and data. Reconnecting clients can send `Last-Event-ID` and fetch the latest snapshot after a notification.
 
 Send `Content-Type: application/json` for card and board bodies, and multipart form data for uploads. Browser writes must come from the board's origin. CLI requests may omit `Origin`.
 
@@ -132,7 +136,7 @@ Set options in `.env` (Docker) or the environment (local):
 
 For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
 
-Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota.
+Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards, 1 MiB per import request, and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota. The server handles up to 32 concurrent connections, with live sync using up to eight of those slots.
 
 Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 100 files or 100 MiB per board. Authenticated uploads are stored under `KANBAN_UPLOADS/.users/<username>/`. For upgrades, re-upload older backgrounds or copy only files with known ownership into the appropriate owner directory. With auth disabled, the single board stores its files directly in the configured upload root. Replacing or removing an uploaded background deletes its previous file after the board is saved. At quota, the server reclaims unreferenced files in that board's upload directory. If a pending upload has been reclaimed, select it again.
 
@@ -194,7 +198,6 @@ The Monte Carlo forecast samples daily completion counts from those 28 days, inc
 These are deliberate trade-offs for a single-file, no-database board — worth knowing before you deploy it:
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
-- **No real-time sync.** Two browsers editing the same card will overwrite each other; the last write wins. There is no websocket and no polling.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
 - **No stage history, comments, attachments, due dates, or assignees.**
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.

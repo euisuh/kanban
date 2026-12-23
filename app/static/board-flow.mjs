@@ -45,7 +45,7 @@ export function deliveryForecast(board, now = Date.now() / 1000, random = Math.r
     const historicalWip = board.cards.filter(({ column, createdAt, completedAt }) =>
       (ACTIVE_STAGES.includes(column) || (column === "done" && Number.isFinite(completedAt))) &&
       Number.isFinite(createdAt) && createdAt <= checkpoint &&
-      !(completedAt <= checkpoint)
+      (!Number.isFinite(completedAt) || completedAt > checkpoint)
     ).length;
     if (!historicalWip) continue;
     const predicted = deliveryDays(daily.slice(age, age + LOOKBACK), historicalWip, random);

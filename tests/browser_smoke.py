@@ -46,6 +46,9 @@ def test_board_workflow(running_board):
         expect(card).to_contain_text("Saved title")
         expect(title).to_have_value("New modal draft")
         page.locator("#modal-cancel").click()
+        page.unroute("**/api/cards/welcome")
+        page.reload()
+        expect(card).to_contain_text("Saved title")
 
         grip = card.locator(".card-grip")
         todo = page.locator('[data-col-id="todo"]')
@@ -117,3 +120,32 @@ def test_move_card_with_keyboard(running_board):
         expect(moved).to_be_focused()
         page.reload()
         expect(moved).to_be_visible()
+
+
+def test_live_sync_preserves_draft_and_confirms_overwrite(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        context = browser.new_context()
+        phone, laptop = context.new_page(), context.new_page()
+        for page in (phone, laptop):
+            page.goto(f"http://127.0.0.1:{running_board}/")
+            page.locator('.card[data-id="welcome"]').click()
+        phone.locator("#modal-title").fill("Phone title")
+        laptop.locator("#modal-title").fill("Laptop title")
+        laptop.locator("#modal-notes").fill("Laptop notes")
+        laptop.locator("#modal-save").click()
+        expect(phone.locator('.card[data-id="welcome"]')).to_contain_text("Laptop title")
+        expect(phone.locator("#modal-title")).to_have_value("Phone title")
+
+        with phone.expect_event("dialog", predicate=lambda dialog: "title" in dialog.message) as prompt:
+            phone.once("dialog", lambda dialog: dialog.dismiss())
+            phone.locator("#modal-save").click()
+        assert prompt.value.type == "confirm"
+        expect(phone.locator("#modal-title")).to_have_value("Phone title")
+        expect(phone.locator("#modal-save")).to_be_enabled()
+        phone.once("dialog", lambda dialog: dialog.accept())
+        phone.locator("#modal-save").click()
+        expect(laptop.locator('.card[data-id="welcome"]')).to_contain_text("Phone title")
+        laptop.reload()
+        laptop.locator('.card[data-id="welcome"]').click()
+        expect(laptop.locator("#modal-notes")).to_have_value("Laptop notes")

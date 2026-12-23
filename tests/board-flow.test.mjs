@@ -45,6 +45,8 @@ test("Monte Carlo forecast scores historical deadlines against later completions
   const result = deliveryForecast(board, now, () => 0.5);
   assert.match(result, /85%.*within 1 day/);
   assert.match(result, /7\/8 deadlines met/);
+  board.cards[0].completedAt = null;
+  assert.equal(deliveryForecast(board, now, () => 0.5), result);
 });
 
 test("Monte Carlo forecast handles sparse data and a deadline beyond the simulation horizon", () => {

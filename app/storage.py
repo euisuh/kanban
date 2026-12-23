@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -8,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from typing import Any
 
 
@@ -24,6 +25,7 @@ COLUMN_IDS = tuple(column["id"] for column in DEFAULT_COLUMNS)
 
 UPLOAD_BACKGROUND_RE = re.compile(r"^/uploads/[0-9a-fA-F]+\.(?:jpg|jpeg|png|webp|gif)$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+CARD_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def default_board() -> dict[str, Any]:
@@ -68,6 +70,10 @@ class CardNotFound(KeyError):
     pass
 
 
+class BoardConflict(Exception):
+    pass
+
+
 def _text(value: Any, field: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string")
@@ -81,6 +87,12 @@ def _sort_index(value: Any) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise ValueError("sortIndex must be a non-negative integer")
     return value
+
+
+def _scrim(value: Any) -> int:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Background scrim must be finite")
+    return max(0, min(80, int(value))) if type(value) in (int, float) else 30
 
 
 def _valid_background_value(bg_type: str, value: str) -> bool:
@@ -104,6 +116,8 @@ class BoardStore:
 
     def __post_init__(self) -> None:
         self._lock = RLock()
+        self._changed = Condition(self._lock)
+        self._revision = 0
 
     def load(self) -> dict[str, Any]:
         with self._lock:
@@ -119,13 +133,26 @@ class BoardStore:
                 raise RuntimeError(f"{self.path} is not valid JSON; fix or restore it") from exc
 
             try:
-                return self._normalized(board)
+                revision = board.get("revision", 0)
+                card_revisions = board.get("cardRevisions", {})
+                if type(revision) is not int or revision < 0 or not isinstance(card_revisions, dict):
+                    raise ValueError("Invalid board revision")
+                return {**self._normalized(board), "revision": revision, "cardRevisions": card_revisions}
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError(f"{self.path}: invalid board data") from exc
 
-    def save(self, board: dict[str, Any]) -> dict[str, Any]:
+    def save(self, board: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
         with self._lock:
             board = self._normalized(board)
+            previous = self.load() if self.path.exists() else {"revision": 0, "cards": [], "cardRevisions": {}}
+            revision = previous["revision"] + 1
+            old_cards = {} if replace else {card["id"]: card for card in previous["cards"]}
+            board["revision"] = revision
+            board["cardRevisions"] = {
+                card["id"]: previous["cardRevisions"].get(card["id"], 0)
+                if card == old_cards.get(card["id"]) else revision
+                for card in board["cards"]
+            }
             serialized = None
             if self.demo:
                 serialized = json.dumps(board, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -154,7 +181,15 @@ class BoardStore:
             finally:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
+            self._revision = board["revision"]
+            self._changed.notify_all()
             return board
+
+    def wait_for_revision(self, last_seen: str | None, timeout: float) -> int:
+        with self._changed:
+            self._revision = self.load()["revision"]
+            self._changed.wait_for(lambda: str(self._revision) != last_seen, timeout)
+            return self._revision
 
     # Mutators hold the lock across load+save; RLock makes the inner load/save re-entrant.
     def import_board(self, board: dict[str, Any]) -> dict[str, Any]:
@@ -170,7 +205,7 @@ class BoardStore:
             if not isinstance(card, dict):
                 raise ValueError("Invalid card in backup")
             card_id = card.get("id")
-            if not isinstance(card_id, str) or not card_id or card_id in card_ids:
+            if not isinstance(card_id, str) or not CARD_ID_RE.fullmatch(card_id) or card_id in card_ids:
                 raise ValueError("Invalid or duplicate card ID in backup")
             card_ids.add(card_id)
             column = card.get("column")
@@ -190,12 +225,14 @@ class BoardStore:
             bg.get("type"), bg["value"]
         ):
             raise ValueError("Invalid background in backup")
+        if self.demo and bg["type"] == "url":
+            raise ValueError("Remote backgrounds are disabled on the demo board")
         scrim = bg.get("scrim", 30)
         if type(scrim) not in (int, float) or not 0 <= scrim <= 80:
             raise ValueError("Invalid background scrim in backup")
         if bg.get("fit", "cover") not in ("cover", "contain", "center"):
             raise ValueError("Invalid background fit in backup")
-        return self.save(board)
+        return self.save(board, replace=True)
 
     def create_card(self, title: str, notes: str, column: str, project: str = "", priority: int = 4) -> dict[str, Any]:
         with self._lock:
@@ -229,10 +266,14 @@ class BoardStore:
             self.save(board)
             return card
 
-    def update_card(self, card_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def update_card(self, card_id: str, patch: dict[str, Any], *, if_match: str | None = None) -> dict[str, Any]:
         with self._lock:
             board = self.load()
             card = self._find_card(board, card_id)
+            if if_match is not None:
+                match = re.fullmatch(r'"([0-9]{1,20})"', if_match)
+                if not match or not board["cardRevisions"].get(card_id, 0) <= int(match[1]) <= board["revision"]:
+                    raise BoardConflict("Card changed while editing")
 
             if "title" in patch:
                 title = _text(patch["title"], "title")
@@ -321,15 +362,15 @@ class BoardStore:
                 bg_type = str(bg.get("type", "none"))
                 if bg_type not in ("none", "url", "upload", "preset"):
                     raise ValueError("background.type must be none, url, upload, or preset")
+                if self.demo and bg_type == "url":
+                    raise ValueError("Remote backgrounds are disabled on the demo board")
                 fit = str(bg.get("fit", "cover"))
                 if fit not in ("cover", "contain", "center"):
                     raise ValueError("background.fit must be cover, contain, or center")
                 value = str(bg.get("value", "")).strip()
                 if not _valid_background_value(bg_type, value):
                     raise ValueError("background.value must be http(s), /uploads/<hex>.<ext>, or a preset id")
-                raw_scrim = bg.get("scrim", 30)
-                scrim = int(raw_scrim) if isinstance(raw_scrim, (int, float)) and not isinstance(raw_scrim, bool) else 30
-                scrim = max(0, min(80, scrim))
+                scrim = _scrim(bg.get("scrim", 30))
                 settings["background"] = {
                     "type": bg_type,
                     "value": value,
@@ -382,10 +423,11 @@ class BoardStore:
         bg_raw = (board.get("settings") or {}).get("background") or {}
         bg_type = bg_raw.get("type", "none") if bg_raw.get("type") in ("none", "url", "upload", "preset") else "none"
         fit = bg_raw.get("fit", "cover") if bg_raw.get("fit") in ("cover", "contain", "center") else "cover"
-        raw_scrim = bg_raw.get("scrim", 30)
-        scrim = int(raw_scrim) if isinstance(raw_scrim, (int, float)) and not isinstance(raw_scrim, bool) else 30
-        scrim = max(0, min(80, scrim))
-        settings = {"background": {"type": bg_type, "value": str(bg_raw.get("value") or ""), "fit": fit, "scrim": scrim}}
+        scrim = _scrim(bg_raw.get("scrim", 30))
+        value = str(bg_raw.get("value") or "")
+        if self.demo and bg_type == "url":
+            bg_type, value = "none", ""
+        settings = {"background": {"type": bg_type, "value": value, "fit": fit, "scrim": scrim}}
         return {"settings": settings, "columns": columns, "cards": cards}
 
     def _find_card(self, board: dict[str, Any], card_id: str) -> dict[str, Any]:
