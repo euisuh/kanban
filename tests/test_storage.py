@@ -39,7 +39,7 @@ def test_demo_limits_preserve_existing_data_and_allow_shrinking(tmp_path, monkey
     with pytest.raises(BoardQuotaError, match="stored bytes"):
         store.update_card(card["id"], {"notes": "📌" * 21})
     assert path.read_bytes() == before
-    store.delete_card(card["id"])
+    store.delete_card(card["id"], if_match='"{}"'.format(store.load()["revision"]))
     assert path.stat().st_size < len(before) - 1
 
 
@@ -52,7 +52,7 @@ def test_card_lifecycle_persists(tmp_path: Path) -> None:
     assert moved["column"] == "doing"
     assert BoardStore(tmp_path / "board.json").load()["cards"][-1]["notes"] == "Docker first"
 
-    store.delete_card(card["id"])
+    store.delete_card(card["id"], if_match='"{}"'.format(store.load()["revision"]))
 
     assert card["id"] not in {item["id"] for item in store.load()["cards"]}
 
@@ -162,3 +162,11 @@ def test_move_reorders_in_one_save_and_rejects_stale_anchor(tmp_path, monkeypatc
     assert cards[0]["completedAt"] > 0
     assert cards[1]["completedAt"] == first["completedAt"]
     assert "completedAt" not in store.update_card("welcome", {"column": "doing"})
+
+
+def test_invalid_restore_does_not_initialize_board(tmp_path):
+    path = tmp_path / "board.json"
+    store = BoardStore(path)
+    with pytest.raises(ValueError, match="Destination card"):
+        store.restore_card({"id": "undo", "title": "Undo", "column": "todo"}, "missing")
+    assert not path.exists()

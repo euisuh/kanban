@@ -149,3 +149,22 @@ def test_live_sync_preserves_draft_and_confirms_overwrite(running_board):
         laptop.reload()
         laptop.locator('.card[data-id="welcome"]').click()
         expect(laptop.locator("#modal-notes")).to_have_value("Laptop notes")
+
+
+def test_stale_delete_preserves_edit_and_fresh_delete_can_undo(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        page = browser.new_page()
+        base = f"http://127.0.0.1:{running_board}"
+        page.goto(base)
+        card = page.locator('.card[data-id="welcome"]')
+        card.click()
+        assert page.request.patch(f"{base}/api/cards/welcome", data={"title": "Concurrent edit"}).ok
+        page.locator("#modal-delete").click()
+        expect(page.locator("#toast")).to_contain_text("Card changed")
+        expect(card).to_contain_text("Concurrent edit")
+        card.click()
+        page.locator("#modal-delete").click()
+        expect(card).to_have_count(0)
+        page.get_by_role("button", name="Undo").click()
+        expect(card).to_contain_text("Concurrent edit")

@@ -4,6 +4,7 @@ import base64
 from email import policy
 from email.parser import BytesParser
 import json
+import math
 import mimetypes
 import os
 import re
@@ -27,6 +28,7 @@ ALLOWED_UPLOAD_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_UPLOAD_STORAGE_BYTES = 100 * 1024 * 1024  # per board
 MAX_UPLOAD_FILES = 100
+GENERATED_UPLOAD_RE = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp|gif)")
 UPLOAD_GRACE_SECONDS = 600  # quota cleanup spares uploads newer than this
 REQUEST_TIMEOUT = 10  # seconds
 MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
@@ -80,15 +82,22 @@ def _reset_demo_if_due(key: str, store: BoardStore, uploads: Path) -> None:
         minutes = float(os.environ.get("KANBAN_DEMO_RESET_MINUTES", "0"))
     except ValueError:
         return
-    if minutes <= 0 or monotonic() - _demo_reset_at.get(key, 0) < minutes * 60:
+    if not math.isfinite(minutes) or minutes <= 0:
         return
-    _demo_reset_at[key] = monotonic()
-    with _upload_lock:
-        store.save(default_board())
-        if uploads.is_dir() and not uploads.is_symlink():
-            for entry in uploads.iterdir():
-                if entry.is_file() and not entry.is_symlink():
-                    entry.unlink(missing_ok=True)
+    with _store_cache_lock:
+        if monotonic() - _demo_reset_at.get(key, 0) < minutes * 60:
+            return
+        _demo_reset_at[key] = math.inf
+    try:
+        with _upload_lock:
+            store.save(default_board())
+            if uploads.is_dir() and not uploads.is_symlink():
+                for entry in uploads.iterdir():
+                    if GENERATED_UPLOAD_RE.fullmatch(entry.name) and not entry.is_symlink() and entry.is_file():
+                        entry.unlink(missing_ok=True)
+    finally:
+        with _store_cache_lock:
+            _demo_reset_at[key] = monotonic()
 
 
 def _background_upload(settings: dict) -> str:
@@ -212,11 +221,23 @@ def _validate_config() -> None:
         usernames.append(demo[0])
     if len({name.casefold() for name in usernames}) != len(usernames):
         raise ValueError("Board usernames must be distinct, including the demo username")
-    if demo and not os.environ.get("KANBAN_CREDENTIALS"):
-        legacy = Path(os.environ.get("KANBAN_DATA", "data/board.json")).resolve()
-        demo_board = (Path(os.environ.get("KANBAN_DATA_ROOT", "data")) / ".demo" / "board.json").resolve()
-        if legacy.is_relative_to(demo_board.parent):
-            raise ValueError("Demo and private board files must be distinct")
+    if demo:
+        root = Path(os.environ.get("KANBAN_DATA_ROOT", "data")).resolve()
+        demo_board = (root / ".demo" / "board.json").resolve()
+        demo_uploads = _uploads_root(demo[0])
+        if demo_board.is_relative_to(demo_uploads) or demo_uploads.is_relative_to(demo_board):
+            raise ValueError("Demo and private board and upload paths must be distinct")
+        private_users = list(_parse_credentials() or {}) if os.environ.get("KANBAN_CREDENTIALS") else [""]
+        for username in private_users:
+            private_board = (
+                root / username / "board.json" if username
+                else Path(os.environ.get("KANBAN_DATA", "data/board.json"))
+            ).resolve()
+            if private_board.is_relative_to(demo_board.parent):
+                raise ValueError("Demo and private board files must be distinct")
+            if (private_board.is_relative_to(demo_uploads) or demo_uploads.is_relative_to(private_board)
+                    or demo_board.is_relative_to(_uploads_root(username))):
+                raise ValueError("Demo and private board and upload paths must be distinct")
     if demo_path and demo_path == _base_path():
         raise ValueError("Demo and private base paths must be distinct")
     _uploads_root("")
@@ -320,9 +341,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 if cache_key not in _store_cache:
                     _store_cache[cache_key] = BoardStore(board_path, demo=demo)
                     _demo_reset_at[cache_key] = monotonic()
-                elif demo:
-                    _reset_demo_if_due(cache_key, _store_cache[cache_key], _uploads_root(username))
-                return _store_cache[cache_key]
+                store = _store_cache[cache_key]
+            if demo:
+                _reset_demo_if_due(cache_key, store, _uploads_root(username))
+            return store
         # no-auth fallback — honour legacy KANBAN_DATA
         if self.__class__.data_root is not None:
             board_path = (self.__class__.data_root / "board.json").resolve()
@@ -423,8 +445,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
         if path == "/api/cards/restore":
             payload = self._payload()
-            store.restore_card(payload.get("card"), payload.get("beforeId"))
-            self._json(HTTPStatus.CREATED, {"id": payload["card"]["id"]})
+            card_id = store.restore_card(payload.get("card"), payload.get("beforeId"))
+            self._json(HTTPStatus.CREATED, {"id": card_id})
             return
 
         if path == "/api/cards":
@@ -551,7 +573,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
         path = _strip_base_path(parsed.path)
         prefix = "/api/cards/"
         if path.startswith(prefix):
-            store.delete_card(unquote(path[len(prefix):]))
+            if_match = self.headers.get("If-Match")
+            if if_match is None:
+                self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Delete requires an If-Match revision"})
+                return
+            store.delete_card(unquote(path[len(prefix):]), if_match=if_match)
             self._json(HTTPStatus.NO_CONTENT, None)
             return
 

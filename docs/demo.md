@@ -1,6 +1,6 @@
 # Public demo deployment
 
-Set `KANBAN_DEMO_RESET_MINUTES=60` to wipe visitor edits and uploads hourly.
+Set `KANBAN_DEMO_RESET_MINUTES=60` to reset visitor edits and remove generated demo uploads on the first request after each hour. Keep board files outside the demo upload directory.
 
 1. Deploy a tested release behind your TLS proxy. Set `KANBAN_DEMO_BASE_PATH=/kanban/demo`, configure a distinct `KANBAN_DEMO_CREDENTIAL` through the host's existing secret configuration, and set `KANBAN_ORIGIN` to the public origin.
 2. Forward the full demo path to Kanban and verify that the demo mount works anonymously. Verify that the private board still requires its own credentials. Demo data uses the reserved `.demo` directories under the board and upload roots.

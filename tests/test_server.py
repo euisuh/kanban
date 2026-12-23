@@ -4,6 +4,8 @@ import base64
 import http.client
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from contextlib import closing
@@ -73,6 +75,19 @@ def request(port: int, method: str, path: str, body: dict[str, Any] | None = Non
     return res.status, parsed
 
 
+def board_etag(port, mount=""):
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+        conn.request("GET", mount + "/api/board")
+        response = conn.getresponse()
+        assert response.status == 200
+        return response.getheader("ETag")
+
+
+def delete_request(port, path, mount=""):
+    status, data = raw_request(port, "DELETE", path, {"If-Match": board_etag(port, mount)})
+    return status, data or None
+
+
 def _start(tmp_path: Path) -> tuple[ThreadingHTTPServer, threading.Thread, int]:
     HandlerForTest.data_root = tmp_path
     server = KanbanServer(("127.0.0.1", 0), HandlerForTest)
@@ -108,7 +123,7 @@ def test_card_api_lifecycle(tmp_path: Path) -> None:
         assert status == 200
         assert moved["column"] == "doing"
 
-        status, body = request(port, "DELETE", f"/api/cards/{card['id']}")
+        status, body = delete_request(port, f"/api/cards/{card['id']}")
         assert status == 204
         assert body is None
     finally:
@@ -457,7 +472,7 @@ def test_unknown_card_is_404_and_bad_input_is_400(tmp_path: Path) -> None:
     server, thread, port = _start(tmp_path)
     try:
         assert request(port, "PATCH", "/api/cards/nope", {"title": "x"})[0] == 404
-        assert request(port, "DELETE", "/api/cards/nope")[0] == 404
+        assert delete_request(port, "/api/cards/nope")[0] == 404
         assert request(port, "POST", "/api/cards", {"title": "x" * 201})[0] == 400
         assert request(port, "POST", "/api/cards", {"title": None})[0] == 400
         assert request(port, "POST", "/api/cards", {"title": "ok", "column": "nope"})[0] == 400
@@ -600,7 +615,7 @@ def test_demo_card_and_serialized_byte_limits(running_board, monkeypatch, tmp_pa
     assert file.read_bytes() == before
 
     monkeypatch.setattr(storage, "DEMO_MAX_BYTES", len(before) - 1)
-    assert request(port, "DELETE", cards + "/" + card["id"])[0] == 204
+    assert delete_request(port, cards + "/" + card["id"], "/demo")[0] == 204
     assert len(file.read_bytes()) < len(before) - 1
 
     auth = "Basic " + base64.b64encode(b"owner:password").decode()
@@ -685,7 +700,7 @@ def test_writes_require_same_origin_and_json(running_board, monkeypatch):
     assert raw_request(port, "DELETE", "/api/cards/welcome", {"Sec-Fetch-Site": "cross-site"})[0] == 403
     assert raw_request(port, "POST", "/api/cards", origin | {"Content-Type": "application/json"},
                        b'{"title":"accepted"}')[0] == 201
-    assert raw_request(port, "DELETE", "/api/cards/welcome", origin)[0] == 204
+    assert raw_request(port, "DELETE", "/api/cards/welcome", origin | {"If-Match": board_etag(port)})[0] == 204
 
 
 def test_move_api_returns_positions(running_board):
@@ -766,7 +781,7 @@ def test_board_backup_round_trip_and_invalid_import(running_board):
         assert response.getheader("Content-Disposition") == 'attachment; filename="kanban-board.json"'
         backup = json.loads(response.read())
 
-    assert request(port, "DELETE", "/api/cards/" + card["id"])[0] == 204
+    assert delete_request(port, "/api/cards/" + card["id"])[0] == 204
     assert request(port, "POST", "/api/board/import", backup) == (200, backup)
     assert request(port, "POST", "/api/board/import", {**backup, "cards": backup["cards"] * 2})[0] == 400
     assert request(port, "GET", "/api/board") == (200, backup)
@@ -787,8 +802,6 @@ def test_bad_column_is_a_server_error(running_board, tmp_path):
 
 
 def test_cli_add_and_export(running_board):
-    import subprocess
-    import sys
 
     cmd = [sys.executable, "-m", "app.cli", "--url", f"http://127.0.0.1:{running_board}"]
     added = subprocess.check_output([*cmd, "add", "Fix *login* @Auth p1 | Safari"], text=True).strip()
@@ -838,8 +851,6 @@ def test_patch_column_appends_without_changing_explicit_order(running_board):
 
 
 def test_cli_import_markdown(running_board, tmp_path):
-    import subprocess
-    import sys
 
     source = tmp_path / "tasks.md"
     cmd = [sys.executable, "-m", "app.cli", "--url", f"http://127.0.0.1:{running_board}",
@@ -860,6 +871,36 @@ def test_cli_import_markdown(running_board, tmp_path):
     assert [(card["title"], card["column"]) for card in board["cards"][1:]] == [
         ("Open task", "backlog"), ("Finished task", "done"),
     ]
+
+
+def test_trello_preview_round_trips_through_board_import(tmp_path):
+    source = tmp_path / "trello.json"
+    source.write_text(json.dumps({
+        "lists": [
+            {"id": "a", "name": "Doing"}, {"id": "b", "name": "Ideas"},
+            {"id": "c", "name": "Archived", "closed": True},
+        ],
+        "cards": [
+            {"id": "second", "idList": "a", "name": "Second", "pos": 20},
+            {"id": "first", "idList": "a", "name": "First", "pos": 10, "desc": "Notes"},
+            {"id": "idea", "idList": "b", "name": "Idea"},
+            {"id": "archived-card", "idList": "a", "closed": True},
+            {"id": "archived-list-card", "idList": "c"},
+        ],
+    }), encoding="utf-8")
+    cmd = [sys.executable, "-m", "app.cli", "preview-trello", str(source), "--list", "Doing=doing"]
+    store = server_module.BoardStore(tmp_path / "board.json")
+    store.load()
+    initial = store.path.read_bytes()
+    preview = json.loads(subprocess.check_output(cmd, text=True))
+    assert store.path.read_bytes() == initial
+    board = store.import_board(preview)
+    assert [(c["id"], c["column"], c["sortIndex"], c["notes"]) for c in board["cards"]] == [
+        ("first", "doing", 0, "Notes"), ("second", "doing", 1, ""), ("idea", "backlog", 2, ""),
+    ]
+    invalid = subprocess.run(cmd + ["--list", "Missing=done"], capture_output=True, text=True)
+    assert invalid.returncode == 1 and not invalid.stdout
+    assert "missing or archived" in invalid.stderr
 
 
 def test_card_patch_rejects_stale_board_etag(running_board):
@@ -961,15 +1002,66 @@ def test_restore_card_keeps_identity_and_position(running_board):
     port = running_board
     ids = [request(port, "POST", "/api/cards", {"title": t, "column": "todo"})[1]["id"] for t in "abc"]
     card = next(c for c in request(port, "GET", "/api/board")[1]["cards"] if c["id"] == ids[1])
-    assert request(port, "DELETE", f"/api/cards/{ids[1]}")[0] in (200, 204)
-    assert request(port, "POST", "/api/cards/restore", {"card": card, "beforeId": ids[2]})[0] == 201
+    assert delete_request(port, f"/api/cards/{ids[1]}")[0] in (200, 204)
+    old_revision = int(board_etag(port).strip('"'))
+    assert request(port, "POST", "/api/cards/restore", {"card": card, "beforeId": ids[2]}) == (201, {"id": ids[1]})
+    assert board_etag(port) == f'"{old_revision + 1}"'
+    _, backup = request(port, "GET", "/api/board/export")
+    assert request(port, "POST", "/api/board/import", backup) == (200, backup)
     cards = sorted((c for c in request(port, "GET", "/api/board")[1]["cards"] if c["column"] == "todo"),
                    key=lambda c: c["sortIndex"])
     assert [c["id"] for c in cards] == ids
-    assert next(c for c in cards if c["id"] == ids[1])["createdAt"] == card["createdAt"]
+    restored = next(c for c in cards if c["id"] == ids[1])
+    assert restored["createdAt"] == card["createdAt"]
+    assert restored["updatedAt"] == card["updatedAt"]
     assert len({c["sortIndex"] for c in cards}) == 3
     assert request(port, "POST", "/api/cards/restore", {"card": card})[0] == 400  # duplicate id
 
+
+@pytest.mark.parametrize("changes,before_id", [
+    ({"column": "bogus"}, None),
+    ({"id": "../a b"}, None),
+    ({"id": None}, None),
+    ({"notes": "x" * 10_001}, None),
+    ({"title": "x" * 201}, None),
+    ({"title": {"k": 1}}, None),
+    ({"createdAt": -5}, None),
+    ({"createdAt": float("inf")}, None),
+    ({}, "missing"),
+])
+def test_invalid_restore_leaves_board_unchanged(running_board, tmp_path, changes, before_id):
+    port = running_board
+    board_etag(port)
+    path = tmp_path / "board.json"
+    before = path.read_bytes()
+    card = {"id": "restored", "title": "Undo", "column": "todo"} | changes
+    if card["id"] is None:
+        del card["id"]
+    assert request(port, "POST", "/api/cards/restore", {"card": card, "beforeId": before_id})[0] == 400
+    assert path.read_bytes() == before
+
+
+def test_delete_requires_current_card_revision(running_board, tmp_path):
+    port = running_board
+    old_tag = board_etag(port)
+    path = "/api/cards/welcome"
+    assert request(port, "PATCH", path, {"title": "Concurrent edit"})[0] == 200
+    tag = board_etag(port)
+    board_file = tmp_path / "board.json"
+    before = board_file.read_bytes()
+    assert raw_request(port, "DELETE", path, {})[0] == 428
+    assert raw_request(port, "DELETE", path, {"If-Match": old_tag})[0] == 409
+    assert board_file.read_bytes() == before
+    assert request(port, "POST", "/api/cards", {"title": "Unrelated card"})[0] == 201
+    assert raw_request(port, "DELETE", path, {"If-Match": tag})[0] == 204
+
+
+def test_demo_uploads_cannot_contain_private_data(tmp_path, monkeypatch):
+    monkeypatch.delenv("KANBAN_CREDENTIALS", raising=False)
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DATA", str(tmp_path / "uploads" / ".demo" / "private.json"))
+    with pytest.raises(ValueError, match="board and upload paths"):
+        server_module._validate_config()
 
 
 def test_demo_resets_when_due(tmp_path, monkeypatch):
@@ -977,11 +1069,45 @@ def test_demo_resets_when_due(tmp_path, monkeypatch):
     store.create_card("vandal", "", "todo")
     uploads = tmp_path / "uploads"
     uploads.mkdir()
-    (uploads / "a.png").write_bytes(b"x")
+    generated = uploads / ("a" * 32 + ".png")
+    generated.write_bytes(b"x")
+    unrelated = uploads / "private.json"
+    unrelated.write_bytes(b"keep")
     monkeypatch.setenv("KANBAN_DEMO_RESET_MINUTES", "1")
     server_module._demo_reset_at["k"] = time.monotonic()
     server_module._reset_demo_if_due("k", store, uploads)
-    assert len(store.load()["cards"]) == 2 and (uploads / "a.png").exists()  # not due yet
+    assert len(store.load()["cards"]) == 2 and generated.exists()  # not due yet
     server_module._demo_reset_at["k"] = time.monotonic() - 61
     server_module._reset_demo_if_due("k", store, uploads)
-    assert [c["id"] for c in store.load()["cards"]] == ["welcome"] and not list(uploads.iterdir())
+    assert [c["id"] for c in store.load()["cards"]] == ["welcome"] and not generated.exists()
+    assert unrelated.read_bytes() == b"keep"
+
+
+
+def test_demo_reset_releases_cache_lock_and_runs_once(tmp_path, monkeypatch):
+    store = server_module.BoardStore(tmp_path / "board.json", demo=True)
+    monkeypatch.setenv("KANBAN_DEMO_RESET_MINUTES", "1")
+    monkeypatch.setitem(server_module._demo_reset_at, "concurrent", time.monotonic() - 61)
+    entered = threading.Event()
+    release = threading.Event()
+    original_save = store.save
+
+    def paused_save(board):
+        entered.set()
+        release.wait(timeout=2)
+        return original_save(board)
+
+    monkeypatch.setattr(store, "save", paused_save)
+    args = ("concurrent", store, tmp_path / "uploads")
+    worker = threading.Thread(target=server_module._reset_demo_if_due, args=args)
+    worker.start()
+    try:
+        assert entered.wait(timeout=1)
+        assert server_module._store_cache_lock.acquire(timeout=0.5)
+        server_module._store_cache_lock.release()
+        server_module._reset_demo_if_due(*args)
+        assert not store.path.exists()
+    finally:
+        release.set()
+        worker.join(timeout=2)
+    assert store.load()["revision"] == 1

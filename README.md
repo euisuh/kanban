@@ -71,7 +71,8 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | `GET` | `/healthz` | Check whether the server is responding, without auth |
 | `POST` | `/api/cards` | Create a card |
 | `PATCH` | `/api/cards/<id>` | Update title, notes, project, priority, column, order |
-| `DELETE` | `/api/cards/<id>` | Delete a card |
+| `DELETE` | `/api/cards/<id>` | Delete a card with the observed board ETag |
+| `POST` | `/api/cards/restore` | Restore a deleted card and its position |
 | `PATCH` | `/api/board/move` | Move a card and reorder its destination in one write |
 | `PATCH` | `/api/board/settings` | Update settings (background type/value/fit) |
 | `POST` | `/api/upload` | Upload a background image (multipart) |
@@ -79,6 +80,8 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a destination card ID to insert before it, or `null` to append. The response contains position updates for cards changed in that write. A stale destination card rejects the entire move.
 
 For conditional card edits, send the quoted `ETag` from `GET /api/board` as `If-Match` on the card PATCH. If that card changed after the observed revision, the server returns `409`. Clients can fetch the current board and retry against its ETag. Existing clients can omit the header for an unconditional update. The event endpoint sends the revision as the event ID and data. Reconnecting clients can send `Last-Event-ID` and fetch the latest snapshot after a notification.
+
+Card DELETE requires the quoted board `ETag` as `If-Match`. A missing header returns `428`. A stale card revision returns `409` and keeps the card. After deletion, Undo sends the original card to `/api/cards/restore` with an optional `beforeId`. Card validation and placement succeed together or leave the board unchanged.
 
 Send `Content-Type: application/json` for card and board bodies, and multipart form data for uploads. Browser writes must come from the board's origin. CLI requests may omit `Origin`.
 
@@ -157,6 +160,16 @@ python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 ```
 
 Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Each card is saved separately. If a request fails, earlier cards stay saved and the CLI reports how many it added. Importing the same file again creates duplicates.
+
+### Preview a Trello migration
+
+```bash
+python -m app.cli preview-trello trello.json --list 'In Progress=doing' --list 'Finished=done' > preview.json
+```
+
+The command writes a Kanban backup locally. It copies active card IDs, titles, descriptions, and order, skips archived cards and lists, and puts unmapped lists in Backlog. Kanban assigns timestamps on import. Labels, checklists, and attachments stay in Trello.
+
+Inspect `preview.json` and export your current board before importing the preview through **Board settings → Import JSON**. To reverse the import, reimport the original backup. Copy upload files separately if you need to preserve an uploaded background.
 
 ## Project structure
 

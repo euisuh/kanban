@@ -1,14 +1,15 @@
-"""Add cards and import or export task lists through the board HTTP API."""
+"""Add cards, import or export task lists, and preview Trello migrations."""
 
 import argparse
 from getpass import getpass
 import json
+import math
 from pathlib import Path
 import re
 from urllib.error import HTTPError
 from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
 
-from .storage import LIMITS
+from .storage import COLUMN_IDS, LIMITS, _validate_card, default_board
 
 
 def parse_quick_add(raw):
@@ -46,6 +47,58 @@ def markdown(board):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def trello_preview(source, mappings):
+    if not isinstance(source, dict) or any(not isinstance(source.get(key), list) for key in ("lists", "cards")):
+        raise ValueError("Trello export requires lists and cards")
+    columns = {}
+    for mapping in mappings:
+        name, _, column = mapping.rpartition("=")
+        if not name or column not in COLUMN_IDS or name in columns:
+            raise ValueError(f"Invalid list mapping: {mapping}")
+        columns[name] = column
+    lists = {}
+    for index, item in enumerate(source["lists"]):
+        if not isinstance(item, dict) or any(not isinstance(item.get(key), str) for key in ("id", "name")):
+            raise ValueError("Invalid Trello list")
+        if item["id"] in lists:
+            raise ValueError("Duplicate Trello list ID")
+        lists[item["id"]] = (index, item["name"], item.get("closed") is True)
+    if columns.keys() - {name for _, name, closed in lists.values() if not closed}:
+        raise ValueError("A mapping names a missing or archived Trello list")
+
+    pending = []
+    ids = set()
+    for item in source["cards"]:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Trello card")
+        if item.get("closed") is True:
+            continue
+        list_id = item.get("idList")
+        if not isinstance(list_id, str) or list_id not in lists:
+            raise ValueError("Trello card refers to a missing list")
+        index, name, closed = lists[list_id]
+        if closed:
+            continue
+        position = item.get("pos", 0)
+        if type(position) not in (int, float) or (type(position) is float and not math.isfinite(position)):
+            raise ValueError("Invalid Trello card position")
+        card = {
+            "id": item.get("id"), "title": item.get("name"), "notes": item.get("desc", ""),
+            "column": columns.get(name, "backlog"),
+        }
+        card_id = _validate_card(card)
+        if card_id in ids:
+            raise ValueError("Duplicate Trello card ID")
+        ids.add(card_id)
+        pending.append((index, position, card))
+
+    board = default_board()
+    board["cards"] = []
+    for sort_index, (_, _, card) in enumerate(sorted(pending, key=lambda item: item[:2])):
+        board["cards"].append({**card, "sortIndex": sort_index})
+    return board
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080", help="Board URL, including any mount path")
@@ -56,7 +109,17 @@ def main():
     import_command = commands.add_parser("import")
     import_command.add_argument("--from", dest="source", choices=["markdown"], required=True)
     import_command.add_argument("file", type=Path)
+    preview = commands.add_parser("preview-trello", help="Convert a Trello JSON export to a Kanban backup")
+    preview.add_argument("file", type=Path)
+    preview.add_argument("--list", dest="mappings", action="append", default=[], metavar="NAME=COLUMN")
     args = parser.parse_args()
+    if args.command == "preview-trello":
+        try:
+            source = json.loads(args.file.read_text(encoding="utf-8-sig"))
+            print(json.dumps(trello_preview(source, args.mappings), indent=2))
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"{exc}\n")
+        return
     base = args.url.rstrip("/")
     passwords = HTTPPasswordMgrWithDefaultRealm()
     if args.user:

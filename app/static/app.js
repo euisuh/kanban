@@ -488,16 +488,6 @@ async function updateCard(id, patch, shouldRender = true, etag = null) {
   return updated;
 }
 
-async function deleteCard(id) {
-  const removed = board.cards.find((c) => c.id === id);
-  if (!removed) return;
-  if (activeCardId === id) closeModal();
-  await api(`/api/cards/${encodeURIComponent(id)}`, { method: "DELETE" });
-  board.cards = board.cards.filter((c) => c.id !== id);
-  render();
-  showUndo(removed);
-}
-
 async function moveCard(id, colId, beforeId) {
   movePending = true;
   try {
@@ -690,10 +680,29 @@ modalClose.addEventListener("click", closeModal);
 modalCancel.addEventListener("click", closeModal);
 modalSave.addEventListener("click", saveModal);
 modalDelete.addEventListener("click", async () => {
-  if (!activeCardId) return;
+  if (!activeCardId || modalDelete.disabled) return;
   const id = activeCardId;
-  closeModal();
-  await deleteCard(id);
+  const removed = modalBase;
+  const revision = modalRevision;
+  modalDelete.disabled = true;
+  try {
+    await api(`/api/cards/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "If-Match": modalTag },
+    });
+    if (activeCardId === id) closeModal();
+    board.cards = board.cards.filter((card) => card.id !== id);
+    render();
+    showUndo(removed);
+  } catch (err) {
+    if (err.status === 409 || err.status === 404) {
+      if (revision === modalRevision) closeModal();
+      scheduleRefresh();
+    }
+    showToast(err.message);
+  } finally {
+    modalDelete.disabled = false;
+  }
 });
 modalOverlay.addEventListener("mousedown", (e) => {
   if (e.target === modalOverlay) closeModal();
@@ -1129,11 +1138,6 @@ function cssUrl(str) {
 
 // ── Boot ──────────────────────────────────────────────────────
 
-async function boot() {
-  await refreshBoard();
-  connectEvents();
-}
-
 let refreshTimer;
 function scheduleRefresh(delay = 0) {
   if (refreshTimer) return;
@@ -1156,8 +1160,10 @@ async function refreshBoard() {
     return;
   }
   if (snapshot.etag === boardTag) return;
+  const firstSnapshot = boardTag === null;
   board = snapshot.body;
   boardTag = snapshot.etag;
+  if (firstSnapshot) connectEvents();
   demoBoard = snapshot.demo;
   applyBg(board.settings);
   const focusedCard = document.activeElement?.closest(".card");
@@ -1178,7 +1184,7 @@ function connectEvents() {
   };
 }
 
-boot().catch((err) => {
+refreshBoard().catch((err) => {
   const p = document.createElement("p");
   p.style.cssText = "color:var(--p1);padding:20px";
   p.textContent = err.message;
