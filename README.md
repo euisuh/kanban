@@ -65,7 +65,8 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
-| `GET` | `/api/events` | Server-sent board revision notifications |
+| `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
+| `GET` | `/api/history` | Append-only log of card creations, column moves and deletions: `[{card, from, to, ts}]` |
 | `GET` | `/api/board/export` | Download board JSON |
 | `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
 | `POST` | `/api/board/import` | Replace the board with a JSON backup using its observed `If-Match` (16 MiB, 1 MiB for demo) |
@@ -80,7 +81,7 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 
 For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a destination card ID to insert before it, or `null` to append. The response contains position updates for cards changed in that write. A stale destination card rejects the entire move.
 
-For conditional card edits, send the quoted `ETag` from `GET /api/board` as `If-Match` on the card PATCH. If that card changed after the observed revision, the server returns `409`. Clients can fetch the current board and retry against its ETag. Existing clients can omit the header for an unconditional update. The event endpoint sends the revision as the event ID and data. Reconnecting clients can send `Last-Event-ID` and fetch the latest snapshot after a notification.
+For conditional card edits, send the quoted `ETag` from `GET /api/board` as `If-Match` on the card PATCH. If that card changed after the observed revision, the server returns `409`. Clients can fetch the current board and retry against its ETag. Card PATCH without the header is last-write-wins; move, delete and import require it and return `428` otherwise. The event endpoint sends the revision as the event ID and data. Reconnecting clients can send `Last-Event-ID` and fetch the latest snapshot after a notification.
 
 Card DELETE requires the quoted board `ETag` as `If-Match`. A missing header returns `428`. A stale card revision returns `409` and keeps the card. After deletion, Undo sends the original card to `/api/cards/restore` with an optional `beforeId`. Card validation and placement succeed together or leave the board unchanged.
 
@@ -220,7 +221,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **No stage history, comments, attachments, or assignees.** Imported due dates are read-only.
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on, with no chart yet. It is skipped on the demo board and on backup replacement. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.

@@ -34,9 +34,11 @@ UPLOAD_GRACE_SECONDS = 600  # quota cleanup spares uploads newer than this
 REQUEST_TIMEOUT = 10  # seconds
 MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
 MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
-MAX_REQUESTS = 32
-_event_slots = BoundedSemaphore(8)
+MAX_REQUESTS = 128
+_event_slots = BoundedSemaphore(32)
 _demo_event_slots = BoundedSemaphore(4)
+EVENTS_PER_BOARD = 3
+_board_event_slots: dict[str, BoundedSemaphore] = {}
 
 _MIME_TO_EXT = {
     "image/jpeg": ".jpg",
@@ -381,6 +383,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, board, send_body=send_body, attachment=path.endswith("/export"),
                        etag=f'"{revision}"')
             return
+        if path == "/api/history":
+            self._json(HTTPStatus.OK, store.history(), send_body=send_body)
+            return
         if path == "/api/events" and send_body:
             self._events(store, parsed.query)
             return
@@ -388,7 +393,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
     def _events(self, store: BoardStore, initial_revision: str) -> None:
         slots = _demo_event_slots if store.demo else _event_slots
+        with _store_cache_lock:
+            board_slots = _board_event_slots.setdefault(str(store.path), BoundedSemaphore(EVENTS_PER_BOARD))
+        if not board_slots.acquire(blocking=False):
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Live sync is busy"})
+            return
         if not slots.acquire(blocking=False):
+            board_slots.release()
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Live sync is busy"})
             return
         try:
@@ -410,6 +421,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             slots.release()
+            board_slots.release()
 
     def _serve_page(self, path: str, username: str, send_body: bool = True) -> None:
         if path in _known_base_paths():
@@ -628,8 +640,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
         """Returns username (or '' for no-auth mode) on success; sends 401 and returns None on failure."""
         credentials = _parse_credentials()
         demo = _parse_demo_credential()
-        if demo and not any(name.casefold() == demo[0].casefold() for name in (credentials or {})):
-            credentials = {**(credentials or {}), demo[0]: demo[1]}
+        # Demo credential joins an existing credential set only; a no-auth private board stays open.
+        if demo and credentials is not None and not any(
+            name.casefold() == demo[0].casefold() for name in credentials
+        ):
+            credentials = {**credentials, demo[0]: demo[1]}
         if credentials is None:
             return ""  # no credential env vars → open access
         # Empty dict means vars were set but all entries were malformed → fail closed.
@@ -784,9 +799,24 @@ class KanbanHandler(BaseHTTPRequestHandler):
         if send_body:
             self.wfile.write(data)
 
+    def send_response(self, *args, **kwargs) -> None:
+        self._response_started = True
+        super().send_response(*args, **kwargs)
+
     def handle_one_request(self) -> None:
+        self._response_started = False
         try:
             super().handle_one_request()
+        except Exception as exc:
+            if self._response_started:  # a second status line would corrupt the response
+                print(f"ERROR after response started: {exc!r}")
+                self.close_connection = True
+                return
+            self._handle_error(exc)
+
+    def _handle_error(self, error: Exception) -> None:
+        try:
+            raise error
         except CardNotFound:
             self._json(HTTPStatus.NOT_FOUND, {"error": "Card not found"})
         except BoardConflict as exc:

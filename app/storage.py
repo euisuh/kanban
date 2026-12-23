@@ -175,7 +175,7 @@ class BoardStore:
         with self.lock:
             board = self._normalized(board)
             previous = self.load() if self.path.exists() else {"revision": 0, "cards": [], "cardRevisions": {}}
-            revision = previous["revision"] + 1
+            revision = max(previous["revision"], self._revision or 0) + 1
             old_cards = {} if replace else {card["id"]: card for card in previous["cards"]}
             board["revision"] = revision
             board["cardRevisions"] = {
@@ -212,8 +212,44 @@ class BoardStore:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
             self._revision = board["revision"]
+            if not replace and not self.demo and previous["cards"]:
+                self._log_moves(previous["cards"], board["cards"])
             self._changed.notify_all()
             return board
+
+    @property
+    def history_path(self) -> Path:
+        return self.path.with_name("history.jsonl")
+
+    def _log_moves(self, old: list[dict[str, Any]], new: list[dict[str, Any]]) -> None:
+        """Append (card, from, to, ts) for creations, column moves and deletions. Best effort."""
+        before = {card["id"]: card["column"] for card in old}
+        after = {card["id"]: card["column"] for card in new}
+        now = int(time.time())
+        events = [
+            {"card": cid, "from": before.get(cid), "to": after.get(cid), "ts": now}
+            for cid in before.keys() | after.keys() if before.get(cid) != after.get(cid)
+        ]
+        if events:
+            try:
+                with self.history_path.open("a", encoding="utf-8") as handle:
+                    handle.write("".join(json.dumps(event, sort_keys=True) + "\n" for event in events))
+            except OSError:
+                pass  # history must never fail a board write
+
+    def history(self) -> list[dict[str, Any]]:
+        with self.lock:
+            try:
+                lines = self.history_path.read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return []
+        events = []
+        for line in lines:
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue  # skip a torn trailing line
+        return events
 
     @property
     def revision(self) -> int:
@@ -222,8 +258,7 @@ class BoardStore:
 
     def wait_for_revision(self, last_seen: str | None, timeout: float) -> int:
         with self._changed:
-            if self._revision is None:
-                self._revision = self.load()["revision"]
+            self._revision = self.load()["revision"]  # re-sync if the file was restored externally
             self._changed.wait_for(lambda: str(self._revision) != last_seen, timeout)
             return self._revision
 

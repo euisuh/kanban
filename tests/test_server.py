@@ -1032,7 +1032,7 @@ def test_restore_card_keeps_identity_and_position(running_board):
     ({"title": {"k": 1}}, None),
     ({"createdAt": -5}, None),
     ({"createdAt": float("inf")}, None),
-    ({}, "missing"),
+    ({}, 123),
 ])
 def test_invalid_restore_leaves_board_unchanged(running_board, tmp_path, changes, before_id):
     port = running_board
@@ -1236,3 +1236,58 @@ def test_demo_event_slots_leave_private_sync_available(running_board, monkeypatc
     with slots:
         assert request(running_board, "GET", "/demo/api/events")[0] == 503
         assert request(running_board, "GET", "/api/events")[0] == 200
+
+
+def test_event_slots_are_per_board(running_board, monkeypatch):
+    # Another board holding all its streams must not 503 this one.
+    monkeypatch.setattr(server_module, "_board_event_slots", {"other": threading.BoundedSemaphore(3)})
+    assert request(running_board, "GET", "/api/events")[0] == 200
+
+
+def test_event_slots_cap_one_board(running_board, monkeypatch):
+    monkeypatch.setattr(server_module, "EVENTS_PER_BOARD", 0)
+    monkeypatch.setattr(server_module, "_board_event_slots", {})
+    assert request(running_board, "GET", "/api/events")[0] == 503
+
+
+def test_patch_without_if_match_is_last_write_wins(running_board, tmp_path):
+    assert request(running_board, "PATCH", "/api/cards/welcome", {"title": "Unconditional"})[0] == 200
+    _, board = request(running_board, "GET", "/api/board")
+    assert next(c for c in board["cards"] if c["id"] == "welcome")["title"] == "Unconditional"
+
+
+def test_restored_older_board_file_resyncs_revision(tmp_path):
+    from app.storage import BoardStore
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("a", "", "todo")
+    old = store.path.read_bytes()
+    store.create_card("b", "", "todo")
+    store.create_card("c", "", "todo")
+    store.path.write_bytes(old)  # operator restores an older backup
+    file_revision = json.loads(old)["revision"]
+    assert store.wait_for_revision(str(file_revision), timeout=0.05) == file_revision
+    store.create_card("d", "", "todo")
+    assert store.revision == file_revision + 1
+
+
+def test_history_logs_creation_moves_and_deletes(running_board, tmp_path):
+    port = running_board
+    request(port, "GET", "/api/board")
+    _, card = request(port, "POST", "/api/cards", {"title": "Tracked", "column": "todo"})
+    request(port, "PATCH", f"/api/cards/{card['id']}", {"column": "doing"})
+    assert delete_request(port, f"/api/cards/{card['id']}")[0] in (200, 204)
+    status, events = request(port, "GET", "/api/history")
+    assert status == 200
+    mine = [(e["from"], e["to"]) for e in events if e["card"] == card["id"]]
+    assert mine == [(None, "todo"), ("todo", "doing"), ("doing", None)]
+    assert all(isinstance(e["ts"], int) for e in events)
+
+
+def test_trello_merge_accepts_millisecond_z_due(running_board):
+    port = running_board
+    source = {"lists": [{"id": "l", "name": "Done", "closed": False}],
+              "cards": [{"id": "5f" * 12, "idList": "l", "name": "Ship", "desc": "", "closed": False,
+                         "pos": 1, "due": "2024-01-15T12:00:00.000Z", "idLabels": []}],
+              "labels": [], "checklists": []}
+    status, _ = request(port, "POST", "/api/board/import?mode=merge&dry-run=1", source)
+    assert status == 200
