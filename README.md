@@ -67,13 +67,14 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | `GET` | `/api/board` | Full board: columns, cards, settings |
 | `GET` | `/api/events` | Server-sent board revision notifications |
 | `GET` | `/api/board/export` | Download board JSON |
-| `POST` | `/api/board/import` | Replace the board with a JSON backup, up to 16 MiB (1 MiB for demo) |
+| `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
+| `POST` | `/api/board/import` | Replace the board with a JSON backup using its observed `If-Match` (16 MiB, 1 MiB for demo) |
 | `GET` | `/healthz` | Check whether the server is responding, without auth |
 | `POST` | `/api/cards` | Create a card |
 | `PATCH` | `/api/cards/<id>` | Update title, notes, project, priority, column, order |
 | `DELETE` | `/api/cards/<id>` | Delete a card with the observed board ETag |
 | `POST` | `/api/cards/restore` | Restore a deleted card and its position |
-| `PATCH` | `/api/board/move` | Move a card and reorder its destination in one write |
+| `PATCH` | `/api/board/move` | Move a card and reorder its destination using its observed `If-Match` |
 | `PATCH` | `/api/board/settings` | Update settings (background type/value/fit) |
 | `POST` | `/api/upload` | Upload a background image (multipart) |
 
@@ -108,6 +109,8 @@ For Compose, use the same local image. Compose reads the optional `.env` file an
 ```bash
 KANBAN_IMAGE=kanban-local docker compose up -d --pull never
 ```
+
+For a deployed release, set `KANBAN_IMAGE` to the `ghcr.io/euisuh/kanban@sha256:…` reference in the release workflow summary. Both Compose services use that digest.
 
 ## Running locally (without Docker)
 
@@ -161,15 +164,19 @@ python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 
 Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Each card is saved separately. If a request fails, earlier cards stay saved and the CLI reports how many it added. Importing the same file again creates duplicates.
 
-### Preview a Trello migration
+### Import a Trello board
+
+In **Board settings → Import JSON**, select a Trello board export, then review the counts before selecting **Merge Trello cards**. The merge appends active cards to Backlog and skips archived cards, archived lists, and IDs already on the board. The first named label becomes the project. Additional labels and checklists go into notes. The card modal displays imported due dates, and 24-digit hexadecimal Trello IDs supply creation timestamps. Attachments stay in Trello.
+
+For custom list mapping, generate a Kanban JSON backup locally.
 
 ```bash
 python -m app.cli preview-trello trello.json --list 'In Progress=doing' --list 'Finished=done' > preview.json
 ```
 
-The command writes a Kanban backup locally. It copies active card IDs, titles, descriptions, and order, skips archived cards and lists, and puts unmapped lists in Backlog. Kanban assigns timestamps on import. Labels, checklists, and attachments stay in Trello.
+Unmapped lists go to Backlog. Empty titles become `Untitled`. Titles that exceed the limit continue in notes, and shortened notes end with `…[truncated]`. The CLI reports adjustments per card on stderr. Importing the generated Kanban backup replaces the board, so export the current board first if you want to reverse that replacement. Keep uploaded background files separately.
 
-Inspect `preview.json` and export your current board before importing the preview through **Board settings → Import JSON**. To reverse the import, reimport the original backup. Copy upload files separately if you need to preserve an uploaded background.
+API clients can POST the Trello export to `/api/board/import?mode=merge&dry-run=1` for counts and an ETag. Apply the same export to `/api/board/import?mode=merge` with that ETag in `If-Match`. A stale ETag returns HTTP 409. Backup replacement likewise requires the ETag from the board the client observed before confirming.
 
 ## Project structure
 
@@ -213,7 +220,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **No stage history, comments, attachments, due dates, or assignees.**
+- **No stage history, comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.
@@ -229,7 +236,7 @@ Issues and pull requests are welcome.
 
 ## Releases
 
-Version tags such as `v1.0.0` run CI and then publish the tested Linux amd64 image to GHCR with a matching GitHub release. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
+Version tags such as `v1.0.0` run CI and then publish the tested Linux amd64 image to GHCR with a matching GitHub release. Publication is serialized. Only the highest published stable version is promoted to `latest`. The workflow summary provides the digest for Compose deployments. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
 
 ## Author
 

@@ -16,9 +16,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .storage import BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, UPLOAD_BACKGROUND_RE
+from .trello import convert_trello
 
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
 MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
 MAX_REQUESTS = 32
 _event_slots = BoundedSemaphore(8)
+_demo_event_slots = BoundedSemaphore(4)
 
 _MIME_TO_EXT = {
     "image/jpeg": ".jpg",
@@ -385,7 +387,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self._serve_page(parsed.path, username, send_body=send_body)
 
     def _events(self, store: BoardStore, initial_revision: str) -> None:
-        if not _event_slots.acquire(blocking=False):
+        slots = _demo_event_slots if store.demo else _event_slots
+        if not slots.acquire(blocking=False):
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Live sync is busy"})
             return
         try:
@@ -406,7 +409,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
         finally:
-            _event_slots.release()
+            slots.release()
 
     def _serve_page(self, path: str, username: str, send_body: bool = True) -> None:
         if path in _known_base_paths():
@@ -429,6 +432,28 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
         if path == "/api/board/import":
             payload = self._payload(DEMO_MAX_BYTES if store.demo else MAX_IMPORT_BYTES, quota=store.demo)
+            options = parse_qs(parsed.query, keep_blank_values=True)
+            if options.get("mode") == ["merge"]:
+                dry_run = options.get("dry-run") == ["1"]
+                if set(options) - {"mode", "dry-run"} or ("dry-run" in options and not dry_run):
+                    raise ValueError("Invalid Trello merge options")
+                if_match = self.headers.get("If-Match")
+                if not dry_run and if_match is None:
+                    self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Merge requires an If-Match revision"})
+                    return
+                cards, skipped, truncated, _ = convert_trello(payload, [])
+                added, revision = store.merge_cards(cards, if_match=None if dry_run else if_match)
+                self._json(HTTPStatus.OK, {
+                    "added": len(added), "skipped": skipped + len(cards) - len(added),
+                    "truncated": len(truncated.intersection(added)),
+                }, etag=f'"{revision}"')
+                return
+            if options:
+                raise ValueError("Unsupported import options")
+            if_match = self.headers.get("If-Match")
+            if if_match is None:
+                self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Import requires an If-Match revision"})
+                return
             uploads = _uploads_root(username)
             with _upload_lock:
                 previous = _background_upload(store.load()["settings"])
@@ -436,11 +461,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 filename = _background_upload(settings) if isinstance(settings, dict) else ""
                 if filename and not self._has_upload(uploads, filename):
                     settings["background"].update(type="none", value="")
-                imported = store.import_board(payload)
+                imported = store.import_board(payload, if_match=if_match)
                 _remove_replaced_upload(uploads, previous, imported["settings"])
-            imported.pop("revision")
+            revision = imported.pop("revision")
             imported.pop("cardRevisions")
-            self._json(HTTPStatus.OK, imported)
+            self._json(HTTPStatus.OK, imported, etag=f'"{revision}"')
             return
 
         if path == "/api/cards/restore":
@@ -454,14 +479,16 @@ class KanbanHandler(BaseHTTPRequestHandler):
             priority = payload.get("priority", 4)
             if not isinstance(priority, int) or isinstance(priority, bool):
                 raise ValueError("Priority must be 1–4")
-            card = store.create_card(
-                payload.get("title", ""),
-                payload.get("notes", ""),
-                str(payload.get("column", "backlog")),
-                project=payload.get("project", ""),
-                priority=priority,
-            )
-            self._json(HTTPStatus.CREATED, card)
+            with store.lock:
+                card = store.create_card(
+                    payload.get("title", ""),
+                    payload.get("notes", ""),
+                    str(payload.get("column", "backlog")),
+                    project=payload.get("project", ""),
+                    priority=priority,
+                )
+                revision = store.revision
+            self._json(HTTPStatus.CREATED, card, etag=f'"{revision}"')
             return
 
         if path == "/api/upload":
@@ -536,15 +563,25 @@ class KanbanHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = _strip_base_path(parsed.path)
         if path == "/api/board/move":
-            changed = store.move_card(self._payload())
-            self._json(HTTPStatus.OK, changed)
+            if_match = self.headers.get("If-Match")
+            if if_match is None:
+                self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Move requires an If-Match revision"})
+                return
+            move = self._payload()
+            with store.lock:
+                changed = store.move_card(move, if_match=if_match)
+                etag = f'"{store.revision}"' if changed else None
+            self._json(HTTPStatus.OK, changed, etag=etag)
             return
 
         prefix = "/api/cards/"
         if path.startswith(prefix):
             card_id = unquote(path[len(prefix):])
-            card = store.update_card(card_id, self._payload(), if_match=self.headers.get("If-Match"))
-            self._json(HTTPStatus.OK, card)
+            patch = self._payload()
+            with store.lock:
+                card = store.update_card(card_id, patch, if_match=self.headers.get("If-Match"))
+                revision = store.revision
+            self._json(HTTPStatus.OK, card, etag=f'"{revision}"')
             return
 
         if path == "/api/board/settings":
@@ -555,9 +592,11 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 filename = _background_upload(payload)
                 if filename and not self._has_upload(uploads, filename):
                     raise ValueError("Background upload is unavailable; upload it again")
-                settings = store.update_settings(payload)
+                with store.lock:
+                    settings = store.update_settings(payload)
+                    revision = store.revision
                 _remove_replaced_upload(uploads, previous, settings)
-            self._json(HTTPStatus.OK, settings)
+            self._json(HTTPStatus.OK, settings, etag=f'"{revision}"')
             return
 
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -577,8 +616,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
             if if_match is None:
                 self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Delete requires an If-Match revision"})
                 return
-            store.delete_card(unquote(path[len(prefix):]), if_match=if_match)
-            self._json(HTTPStatus.NO_CONTENT, None)
+            with store.lock:
+                store.delete_card(unquote(path[len(prefix):]), if_match=if_match)
+                revision = store.revision
+            self._json(HTTPStatus.NO_CONTENT, None, etag=f'"{revision}"')
             return
 
         self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})

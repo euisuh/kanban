@@ -35,8 +35,10 @@ function projectColor(name) {
 
 let pendingWrites = 0;
 let writeGeneration = 0;
+let forceRefresh = false;
 
-async function api(path, { headers, ...options } = {}) {
+async function api(path, { headers, readTag = false, ...options } = {}) {
+  const previousTag = boardTag;
   if (options.method) {
     pendingWrites++;
     writeGeneration++;
@@ -50,10 +52,19 @@ async function api(path, { headers, ...options } = {}) {
       const body = await res.json().catch(() => ({ error: res.statusText }));
       throw Object.assign(new Error(body.error || res.statusText), { status: res.status });
     }
-    if (res.status === 204) return null;
-    const body = await res.json();
-    if (path === "/api/board") {
-      return { body, etag: res.headers.get("etag"), demo: res.headers.has("x-kanban-demo") };
+    const body = res.status === 204 ? null : await res.json();
+    const etag = res.headers.get("etag");
+    if (options.method && !readTag && etag) {
+      if (previousTag && boardTag === previousTag
+          && BigInt(etag.slice(1, -1)) === BigInt(previousTag.slice(1, -1)) + 1n) {
+        boardTag = etag;
+      } else {
+        forceRefresh = true;
+        scheduleRefresh();
+      }
+    }
+    if (path === "/api/board" || readTag) {
+      return { body, etag, demo: res.headers.has("x-kanban-demo") };
     }
     return body;
   } finally {
@@ -448,7 +459,11 @@ async function onPointerUp(e) {
   const { id, info } = drop;
   if (info && info.beforeId !== id) {
     try { await moveCard(id, info.colId, info.beforeId); }
-    catch (err) { showToast(err.message); render(); }
+    catch (err) {
+      scheduleRefresh();
+      showToast(err.message);
+      render();
+    }
   } else {
     render();
   }
@@ -493,8 +508,10 @@ async function moveCard(id, colId, beforeId) {
   try {
     const changed = await api("/api/board/move", {
       method: "PATCH",
+      headers: { "If-Match": boardTag },
       body: JSON.stringify({ id, column: colId, beforeId }),
     });
+    if (!changed.length) scheduleRefresh();
     const positions = new Map(changed.map((card) => [card.id, card]));
     board.cards = board.cards.map((card) => ({ ...card, ...positions.get(card.id) }));
     render();
@@ -577,6 +594,10 @@ function openModal(cardId) {
 
   modalTitle.value = card.title;
   modalNotes.value  = card.notes || "";
+  const due = document.getElementById("modal-due");
+  const dueDate = card.due && new Date(card.due);
+  due.hidden = !dueDate || Number.isNaN(dueDate.getTime());
+  due.textContent = due.hidden ? "" : `Due ${dueDate.toLocaleString()}`;
 
   // project chips
   const projects = [...new Set(board.cards.map((c) => c.project).filter(Boolean))].sort();
@@ -914,6 +935,7 @@ function closeBgPanel() {
   bgRevision++;
   _bgFileToken++;
   bgOverlay.hidden = true;
+  clearTrelloPreview();
 }
 
 function dataUrlToBlob(dataUrl) {
@@ -983,26 +1005,81 @@ bgOverlay.addEventListener("mousedown", (e) => {
 
 const importButton = document.getElementById("board-import");
 const importFile = document.getElementById("board-import-file");
+const trelloPreview = document.getElementById("trello-preview");
+const trelloSummary = document.getElementById("trello-summary");
+const trelloApply = document.getElementById("trello-apply");
+const trelloMergePath = "/api/board/import?mode=merge";
+let trelloDraft = null;
+
+function clearTrelloPreview() {
+  trelloDraft = null;
+  trelloPreview.hidden = true;
+}
+
 importButton.addEventListener("click", () => importFile.click());
 importFile.addEventListener("change", async () => {
   const [file] = importFile.files;
   importFile.value = "";
-  if (!file || !window.confirm("Replace this board with the selected backup?")) return;
+  if (!file) return;
 
   const revision = bgRevision;
+  const observedTag = boardTag;
+  clearTrelloPreview();
   importButton.disabled = true;
   try {
     const limit = demoBoard ? 1 : 16;
-    if (file.size > limit * 1024 * 1024) throw new Error(`Backup exceeds ${limit} MiB`);
-    board = await api("/api/board/import", { method: "POST", body: await file.text() });
+    if (file.size > limit * 1024 * 1024) throw new Error(`Import exceeds ${limit} MiB`);
+    const source = await file.text();
+    const parsed = JSON.parse(source);
+    if (revision !== bgRevision) return;
+    if (Array.isArray(parsed?.lists)) {
+      const { body, etag } = await api(trelloMergePath + "&dry-run=1", {
+        method: "POST", body: source, readTag: true,
+      });
+      if (revision !== bgRevision) return;
+      trelloSummary.textContent = `${body.added} to add · ${body.skipped} skipped · ${body.truncated} shortened`;
+      trelloDraft = { source, etag };
+      trelloApply.disabled = body.added === 0;
+      trelloPreview.hidden = false;
+      return;
+    }
+    if (!window.confirm("Replace this board with the selected backup?")) return;
+    const { body, etag } = await api("/api/board/import", {
+      method: "POST", headers: { "If-Match": observedTag }, body: source, readTag: true,
+    });
+    board = body;
+    boardTag = etag;
     applyBg(board.settings);
     render();
     if (revision === bgRevision) closeBgPanel();
+    scheduleRefresh();
     showToast("Board imported");
   } catch (err) {
     showToast(err.message);
   } finally {
     importButton.disabled = false;
+  }
+});
+
+trelloApply.addEventListener("click", async () => {
+  if (!trelloDraft) return;
+  const { source, etag } = trelloDraft;
+  const revision = bgRevision;
+  trelloApply.disabled = true;
+  importButton.disabled = true;
+  try {
+    const { body } = await api(trelloMergePath, {
+      method: "POST", headers: { "If-Match": etag }, body: source, readTag: true,
+    });
+    if (revision === bgRevision) closeBgPanel();
+    scheduleRefresh();
+    showToast(`Trello import added ${body.added} cards`);
+  } catch (err) {
+    if (revision === bgRevision && err.status === 409) clearTrelloPreview();
+    showToast(err.message);
+  } finally {
+    importButton.disabled = false;
+    if (trelloDraft) trelloApply.disabled = false;
   }
 });
 
@@ -1159,7 +1236,8 @@ async function refreshBoard() {
     scheduleRefresh(250);
     return;
   }
-  if (snapshot.etag === boardTag) return;
+  if (snapshot.etag === boardTag && !forceRefresh) return;
+  forceRefresh = false;
   const firstSnapshot = boardTag === null;
   board = snapshot.body;
   boardTag = snapshot.etag;

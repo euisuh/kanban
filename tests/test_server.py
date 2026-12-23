@@ -56,7 +56,10 @@ def _png_bytes() -> bytes:
     )
 
 
-def request(port: int, method: str, path: str, body: dict[str, Any] | None = None, auth: str | None = None) -> tuple[int, Any]:
+def request(
+    port: int, method: str, path: str, body: dict[str, Any] | None = None,
+    auth: str | None = None, *, if_match: str | None = None,
+) -> tuple[int, Any]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     payload = json.dumps(body).encode("utf-8") if body is not None else None
     headers: dict[str, str] = {}
@@ -64,6 +67,8 @@ def request(port: int, method: str, path: str, body: dict[str, Any] | None = Non
         headers["content-type"] = "application/json"
     if auth is not None:
         headers["authorization"] = auth
+    if if_match is not None:
+        headers["If-Match"] = if_match
     conn.request(method, path, body=payload, headers=headers)
     res = conn.getresponse()
     data = res.read()
@@ -707,10 +712,10 @@ def test_move_api_returns_positions(running_board):
     port = running_board
     first = request(port, "POST", "/api/cards", {"title": "First", "column": "doing"})[1]
     move = {"id": "welcome", "column": "doing", "beforeId": first["id"]}
-    status, positions = request(port, "PATCH", "/api/board/move", move)
+    status, positions = request(port, "PATCH", "/api/board/move", move, if_match=board_etag(port))
     assert status == 200
     assert [(card["id"], card["sortIndex"]) for card in positions] == [("welcome", 0), (first["id"], 1)]
-    assert request(port, "PATCH", "/api/board/move", {**move, "beforeId": "missing"})[0] == 400
+    assert request(port, "PATCH", "/api/board/move", {**move, "beforeId": "missing"}, if_match=board_etag(port))[0] == 400
 
 
 def apply_upload(port, path):
@@ -782,8 +787,8 @@ def test_board_backup_round_trip_and_invalid_import(running_board):
         backup = json.loads(response.read())
 
     assert delete_request(port, "/api/cards/" + card["id"])[0] == 204
-    assert request(port, "POST", "/api/board/import", backup) == (200, backup)
-    assert request(port, "POST", "/api/board/import", {**backup, "cards": backup["cards"] * 2})[0] == 400
+    assert request(port, "POST", "/api/board/import", backup, if_match=board_etag(port)) == (200, backup)
+    assert request(port, "POST", "/api/board/import", {**backup, "cards": backup["cards"] * 2}, if_match=board_etag(port))[0] == 400
     assert request(port, "GET", "/api/board") == (200, backup)
 
 
@@ -826,14 +831,14 @@ def test_import_rejects_unsupported_columns(running_board, invalid_columns):
         columns[-1]["id"] = "finished"
     else:
         columns.reverse()
-    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns})[0] == 400
+    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns}, if_match=board_etag(running_board))[0] == 400
     assert request(running_board, "GET", "/api/board") == (200, backup)
 
 
 def test_import_restores_builtin_column_metadata(running_board):
     _, backup = request(running_board, "GET", "/api/board")
     columns = [dict(column, title="Custom", accent="red", extra=float("nan")) for column in backup["columns"]]
-    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns}) == (200, backup)
+    assert request(running_board, "POST", "/api/board/import", {**backup, "columns": columns}, if_match=board_etag(running_board)) == (200, backup)
     assert request(running_board, "GET", "/api/board") == (200, backup)
 
 
@@ -894,7 +899,7 @@ def test_trello_preview_round_trips_through_board_import(tmp_path):
     initial = store.path.read_bytes()
     preview = json.loads(subprocess.check_output(cmd, text=True))
     assert store.path.read_bytes() == initial
-    board = store.import_board(preview)
+    board = store.import_board(preview, if_match=f'"{store.load()["revision"]}"')
     assert [(c["id"], c["column"], c["sortIndex"], c["notes"]) for c in board["cards"]] == [
         ("first", "doing", 0, "Notes"), ("second", "doing", 1, ""), ("idea", "backlog", 2, ""),
     ]
@@ -953,7 +958,7 @@ def test_frame_headers_and_demo_background_policy(running_board, monkeypatch, tm
     backup = request(port, "GET", "/demo/api/board")[1]
     settings = {"background": {"type": "url", "value": "https://example.com/demo.png"}}
     assert request(port, "PATCH", "/demo/api/board/settings", settings)[0] == 400
-    assert request(port, "POST", "/demo/api/board/import", {**backup, "settings": settings})[0] == 400
+    assert request(port, "POST", "/demo/api/board/import", {**backup, "settings": settings}, if_match=board_etag(port, "/demo"))[0] == 400
     (tmp_path / ".demo" / "board.json").write_text(json.dumps({**backup, "settings": settings}))
     assert request(port, "GET", "/demo/api/board")[1]["settings"]["background"]["type"] == "none"
 
@@ -963,7 +968,7 @@ def test_backup_rejects_unsafe_card_ids(running_board, card_id):
     status, backup = request(running_board, "GET", "/api/board")
     assert status == 200
     backup["cards"][0]["id"] = card_id
-    assert request(running_board, "POST", "/api/board/import", backup)[0] == 400
+    assert request(running_board, "POST", "/api/board/import", backup, if_match=board_etag(running_board))[0] == 400
 
 
 def test_demo_import_enforces_size_before_reading(running_board, monkeypatch):
@@ -1007,7 +1012,7 @@ def test_restore_card_keeps_identity_and_position(running_board):
     assert request(port, "POST", "/api/cards/restore", {"card": card, "beforeId": ids[2]}) == (201, {"id": ids[1]})
     assert board_etag(port) == f'"{old_revision + 1}"'
     _, backup = request(port, "GET", "/api/board/export")
-    assert request(port, "POST", "/api/board/import", backup) == (200, backup)
+    assert request(port, "POST", "/api/board/import", backup, if_match=board_etag(port)) == (200, backup)
     cards = sorted((c for c in request(port, "GET", "/api/board")[1]["cards"] if c["column"] == "todo"),
                    key=lambda c: c["sortIndex"])
     assert [c["id"] for c in cards] == ids
@@ -1111,3 +1116,123 @@ def test_demo_reset_releases_cache_lock_and_runs_once(tmp_path, monkeypatch):
         release.set()
         worker.join(timeout=2)
     assert store.load()["revision"] == 1
+
+
+def test_stale_move_preserves_completion_and_missing_preconditions_fail(running_board):
+    port = running_board
+    observed = board_etag(port)
+    move = {"id": "welcome", "column": "doing"}
+    status, done = request(port, "PATCH", "/api/cards/welcome", {"column": "done"}, if_match=observed)
+    assert status == 200 and done["completedAt"] > 0
+    assert request(port, "PATCH", "/api/board/move", move, if_match=observed)[0] == 409
+    assert request(port, "PATCH", "/api/board/move", move)[0] == 428
+    assert request(port, "GET", "/api/board")[1]["cards"] == [done]
+
+
+def test_move_response_revision_supports_immediate_delete(running_board):
+    port = running_board
+    observed = board_etag(port)
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+        conn.request("PATCH", "/api/board/move", '{"id":"welcome","column":"doing"}', {
+            "Content-Type": "application/json", "If-Match": observed,
+        })
+        response = conn.getresponse()
+        assert response.status == 200
+        revision = response.getheader("ETag")
+        assert revision == f'"{int(observed[1:-1]) + 1}"'
+        response.read()
+    assert request(port, "DELETE", "/api/cards/welcome", if_match=revision)[0] == 204
+
+
+def test_backup_import_rejects_stale_observed_board(running_board):
+    port = running_board
+    revision = board_etag(port)
+    _, backup = request(port, "GET", "/api/board/export")
+    status, card = request(port, "POST", "/api/cards", {"title": "Concurrent addition"})
+    assert status == 201
+    assert request(port, "POST", "/api/board/import", backup)[0] == 428
+    assert request(port, "POST", "/api/board/import", backup, if_match=revision)[0] == 409
+    assert card in request(port, "GET", "/api/board")[1]["cards"]
+
+
+def test_restore_appends_when_successor_moves_to_another_column(running_board):
+    port = running_board
+    a, b, c = [request(port, "POST", "/api/cards", {"title": t, "column": "todo"})[1] for t in "ABC"]
+    assert delete_request(port, "/api/cards/" + a["id"])[0] == 204
+    move = {"id": b["id"], "column": "doing"}
+    assert request(port, "PATCH", "/api/board/move", move, if_match=board_etag(port))[0] == 200
+    assert request(port, "POST", "/api/cards/restore", {"card": a, "beforeId": b["id"]})[0] == 201
+    cards = request(port, "GET", "/api/board")[1]["cards"]
+    todo = sorted((card for card in cards if card["column"] == "todo"), key=lambda card: card["sortIndex"])
+    assert [card["id"] for card in todo] == [c["id"], a["id"]]
+
+
+def test_trello_preview_warns_and_preserves_other_cards(tmp_path):
+    source = tmp_path / "trello.json"
+    source.write_text(json.dumps({
+        "lists": [{"id": "a", "name": "Ideas"}],
+        "cards": [
+            {"id": "long", "idList": "a", "name": "t" * 200 + " overflow", "desc": "n" * 16_384},
+            {"id": "blank", "idList": "a", "name": "  "},
+            {"id": "ok", "idList": "a", "name": "Normal"},
+        ],
+    }))
+    result = subprocess.run([sys.executable, "-m", "app.cli", "preview-trello", str(source)],
+                            check=True, text=True, capture_output=True)
+    long, blank, normal = json.loads(result.stdout)["cards"]
+    assert long["title"] == "t" * 200
+    assert len(long["notes"]) == 10_000
+    assert "overflow" in long["notes"] and long["notes"].endswith("…[truncated]")
+    assert blank["title"] == "Untitled" and normal["title"] == "Normal"
+    assert "Trello card long:" in result.stderr and "Trello card blank:" in result.stderr
+    assert "Trello card ok:" not in result.stderr
+
+
+def test_trello_merge_previews_then_adds_only_new_cards(running_board):
+    port = running_board
+    card_id = "5e0be1000000000000000001"
+    path = "/api/board/import?mode=merge"
+    preview_path = path + "&dry-run=1"
+    source = {
+        "lists": [{"id": "ideas", "name": "Ideas"}],
+        "cards": [
+            {"id": card_id, "idList": "ideas", "name": "Imported", "desc": "Description",
+             "labels": [{"name": "Project"}, {"name": "Other"}], "due": "2027-01-01T00:00:00Z"},
+            {"id": "long", "idList": "ideas", "name": "n" * 202},
+            {"id": "welcome", "idList": "ideas", "name": "Duplicate"},
+            {"id": "archived", "idList": "ideas", "closed": True},
+        ],
+        "checklists": [{"idCard": card_id, "name": "Tasks", "checkItems": [
+            {"name": "Completed work", "state": "complete"}, {"name": "Pending work", "state": "incomplete"},
+        ]}],
+    }
+    before = board_etag(port)
+    expected = {"added": 2, "skipped": 2, "truncated": 1}
+    assert request(port, "POST", preview_path, source) == (200, expected)
+    assert board_etag(port) == before
+    assert request(port, "POST", path, source)[0] == 428
+    assert request(port, "POST", "/api/cards", {"title": "Concurrent addition"})[0] == 201
+    assert request(port, "POST", path, source, if_match=before)[0] == 409
+    assert request(port, "POST", path, source, if_match=board_etag(port)) == (200, expected)
+    cards = request(port, "GET", "/api/board")[1]["cards"]
+    assert len(cards) == 4
+    assert [card["sortIndex"] for card in cards] == [0, 1, 2, 3]
+    imported = cards[2]
+    assert imported["id"] == card_id and imported["createdAt"] == int(card_id[:8], 16)
+    assert imported["project"] == "Project" and imported["due"] == "2027-01-01T00:00:00Z"
+    assert imported["notes"] == "Additional labels: Other\n\nDescription\n\nTasks\n- [x] Completed work\n- [ ] Pending work"
+    revision = board_etag(port)
+    assert request(port, "POST", path, source, if_match=revision) == (
+        200, {"added": 0, "skipped": 4, "truncated": 0},
+    )
+    assert board_etag(port) == revision
+
+
+def test_demo_event_slots_leave_private_sync_available(running_board, monkeypatch):
+    monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
+    monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(server_module, "_demo_event_slots", slots)
+    with slots:
+        assert request(running_board, "GET", "/demo/api/events")[0] == 503
+        assert request(running_board, "GET", "/api/events")[0] == 200

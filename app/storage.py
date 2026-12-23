@@ -8,6 +8,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from threading import Condition, RLock
 from typing import Any
@@ -106,7 +107,14 @@ def _validate_card(card: Any) -> str:
     for field in ("createdAt", "updatedAt", "completedAt"):
         if field in card and (type(card[field]) is not int or card[field] <= 0):
             raise ValueError(f"Invalid {field}")
+    if "due" in card:
+        _validate_due(card["due"])
     return card_id
+
+
+def _validate_due(value: Any) -> None:
+    if not isinstance(value, str) or len(value) > 35 or datetime.fromisoformat(value).tzinfo is None:
+        raise ValueError("Invalid due date")
 
 
 def _scrim(value: Any) -> int:
@@ -135,12 +143,12 @@ class BoardStore:
     demo: bool = False
 
     def __post_init__(self) -> None:
-        self._lock = RLock()
-        self._changed = Condition(self._lock)
+        self.lock = RLock()
+        self._changed = Condition(self.lock)
         self._revision: int | None = None
 
     def load(self) -> dict[str, Any]:
-        with self._lock:
+        with self.lock:
             if not self.path.exists():
                 board = default_board()
                 return self.save(board)
@@ -157,12 +165,14 @@ class BoardStore:
                 card_revisions = board.get("cardRevisions", {})
                 if type(revision) is not int or revision < 0 or not isinstance(card_revisions, dict):
                     raise ValueError("Invalid board revision")
+                if any(type(value) is not int or not 0 <= value <= revision for value in card_revisions.values()):
+                    raise ValueError("Invalid card revision")
                 return {**self._normalized(board), "revision": revision, "cardRevisions": card_revisions}
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError(f"{self.path}: invalid board data") from exc
 
     def save(self, board: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
-        with self._lock:
+        with self.lock:
             board = self._normalized(board)
             previous = self.load() if self.path.exists() else {"revision": 0, "cards": [], "cardRevisions": {}}
             revision = previous["revision"] + 1
@@ -205,6 +215,11 @@ class BoardStore:
             self._changed.notify_all()
             return board
 
+    @property
+    def revision(self) -> int:
+        with self.lock:
+            return self.load()["revision"] if self._revision is None else self._revision
+
     def wait_for_revision(self, last_seen: str | None, timeout: float) -> int:
         with self._changed:
             if self._revision is None:
@@ -213,7 +228,7 @@ class BoardStore:
             return self._revision
 
     # Mutators hold the lock across load+save; RLock makes the inner load/save re-entrant.
-    def import_board(self, board: dict[str, Any]) -> dict[str, Any]:
+    def import_board(self, board: dict[str, Any], *, if_match: str) -> dict[str, Any]:
         columns, cards, settings = (board.get(key) for key in ("columns", "cards", "settings"))
         if not isinstance(columns, list) or not columns or not isinstance(cards, list) or not isinstance(settings, dict):
             raise ValueError("Backup requires columns, cards, and settings")
@@ -239,10 +254,38 @@ class BoardStore:
             raise ValueError("Invalid background scrim in backup")
         if bg.get("fit", "cover") not in ("cover", "contain", "center"):
             raise ValueError("Invalid background fit in backup")
-        return self.save(board, replace=True)
+        with self.lock:
+            self._check_board_revision(self.load(), if_match)
+            return self.save(board, replace=True)
+
+    @staticmethod
+    def _check_board_revision(board: dict[str, Any], if_match: str) -> None:
+        if if_match != f'"{board["revision"]}"':
+            raise BoardConflict("Board changed. Refresh the board and review the import again.")
+
+    def merge_cards(self, cards: list[dict[str, Any]], *, if_match: str | None = None) -> tuple[list[str], int]:
+        with self.lock:
+            board = self.load() if self.path.exists() else {**default_board(), "revision": 0}
+            if if_match is not None:
+                self._check_board_revision(board, if_match)
+            existing = {card["id"] for card in board["cards"]}
+            additions = [card for card in cards if card["id"] not in existing]
+            if self.demo and len(board["cards"]) + len(additions) > DEMO_MAX_CARDS:
+                raise BoardQuotaError(f"Demo board exceeds its {DEMO_MAX_CARDS}-card limit")
+            if if_match is not None and additions:
+                next_index = dict.fromkeys(COLUMN_IDS, 0)
+                for card in board["cards"]:
+                    column = card["column"]
+                    next_index[column] = max(next_index[column], card["sortIndex"] + 1)
+                for card in additions:
+                    column = card["column"]
+                    board["cards"].append({**card, "sortIndex": next_index[column]})
+                    next_index[column] += 1
+                board = self.save(board)
+            return [card["id"] for card in additions], board["revision"]
 
     def create_card(self, title: str, notes: str, column: str, project: str = "", priority: int = 4) -> dict[str, Any]:
-        with self._lock:
+        with self.lock:
             title = _text(title, "title")
             notes = _text(notes, "notes")
             project = _text(project, "project")
@@ -276,14 +319,16 @@ class BoardStore:
     def restore_card(self, raw: Any, before_id: str | None = None) -> str:
         """Re-insert a deleted card at its destination in a single save."""
         card_id = _validate_card(raw)
-        with self._lock:
-            board = self.load() if self.path.exists() else default_board()
+        with self.lock:
+            initialized = self.path.exists()
+            board = self.load() if initialized else default_board()
             if any(card["id"] == card_id for card in board["cards"]):
                 raise ValueError("Card already exists")
             if self.demo and len(board["cards"]) >= DEMO_MAX_CARDS:
                 raise BoardQuotaError(f"Demo board has reached its {DEMO_MAX_CARDS}-card limit")
             card = {**raw, "sortIndex": raw.get("sortIndex", 0)}
-            self._place_card(board, card, card["column"], before_id, int(time.time()))
+            self._place_card(board, card, card["column"], before_id, int(time.time()),
+                             append_if_missing=initialized)
             board["cards"].append(card)
             self.save(board)
             return card_id
@@ -295,7 +340,7 @@ class BoardStore:
             raise BoardConflict("Card changed. Review the latest version and try again.")
 
     def update_card(self, card_id: str, patch: dict[str, Any], *, if_match: str | None = None) -> dict[str, Any]:
-        with self._lock:
+        with self.lock:
             board = self.load()
             card = self._find_card(board, card_id)
             if if_match is not None:
@@ -327,14 +372,16 @@ class BoardStore:
             self.save(board)
             return card
 
-    def move_card(self, move: dict[str, Any]) -> list[dict[str, Any]]:
+    def move_card(self, move: dict[str, Any], *, if_match: str | None = None) -> list[dict[str, Any]]:
         card_id, column, before_id = (move.get(key) for key in ("id", "column", "beforeId"))
         if not isinstance(card_id, str) or not isinstance(column, str):
             raise ValueError("Card id and column are required")
-        with self._lock:
+        with self.lock:
             board = self.load()
             self._require_column(board, column)
             card = self._find_card(board, card_id)
+            if if_match is not None:
+                self._check_card_revision(board, card_id, if_match)
             now = int(time.time())
             changed = self._place_card(board, card, column, before_id, now)
             if any(item is card for item in changed):
@@ -350,7 +397,8 @@ class BoardStore:
             ]
 
     def _place_card(
-        self, board: dict[str, Any], card: dict[str, Any], column: str, before_id: str | None, now: int
+        self, board: dict[str, Any], card: dict[str, Any], column: str, before_id: str | None, now: int,
+        *, append_if_missing: bool = False,
     ) -> list[dict[str, Any]]:
         if before_id is not None and (not isinstance(before_id, str) or before_id == card["id"]):
             raise ValueError("Invalid destination card")
@@ -364,7 +412,9 @@ class BoardStore:
                 if item["id"] == before_id:
                     break
             else:
-                raise ValueError("Destination card is no longer in this column")
+                if not append_if_missing:
+                    raise ValueError("Destination card is no longer in this column")
+                index = len(ordered)
         ordered.insert(index, card)
         changed = []
         for sort_index, item in enumerate(ordered):
@@ -386,7 +436,7 @@ class BoardStore:
             card.pop("completedAt", None)
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
+        with self.lock:
             board = self.load()
             settings = board.get("settings") or {}
             if "background" in patch:
@@ -416,7 +466,7 @@ class BoardStore:
             return board["settings"]
 
     def delete_card(self, card_id: str, *, if_match: str) -> None:
-        with self._lock:
+        with self.lock:
             board = self.load()
             card = self._find_card(board, card_id)
             self._check_card_revision(board, card_id, if_match)
@@ -452,6 +502,9 @@ class BoardStore:
             completed_at = raw.get("completedAt")
             if card["column"] == "done" and type(completed_at) is int and completed_at > 0:
                 card["completedAt"] = completed_at
+            if "due" in raw:
+                _validate_due(raw["due"])
+                card["due"] = raw["due"]
             cards.append(card)
         bg_raw = (board.get("settings") or {}).get("background") or {}
         bg_type = bg_raw.get("type", "none") if bg_raw.get("type") in ("none", "url", "upload", "preset") else "none"

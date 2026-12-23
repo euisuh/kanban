@@ -1,5 +1,6 @@
 """Run with pytest after installing Playwright and Chromium."""
 
+import json
 import os
 
 from playwright.sync_api import expect, sync_playwright
@@ -100,6 +101,30 @@ def test_board_workflow(running_board):
         page.locator("#board-import-file").set_input_files(download.value.path())
         expect(page.locator("#toast")).to_contain_text("Board imported")
         expect(after_backup).to_have_count(0)
+
+
+def test_trello_merge_from_board_settings(running_board):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("KANBAN_TEST_CHROME"))
+        page = browser.new_page()
+        page.goto(f"http://127.0.0.1:{running_board}/")
+        welcome = page.locator('.card[data-id="welcome"]')
+        expect(welcome).to_be_visible()
+        page.locator("#bg-toggle").click()
+        source = {"lists": [{"id": "list", "name": "Ideas"}], "cards": [
+            {"id": "trello", "name": "Trello task", "idList": "list", "due": "2027-01-01T00:00:00Z"},
+        ]}
+        page.locator("#board-import-file").set_input_files({
+            "name": "trello.json", "mimeType": "application/json", "buffer": json.dumps(source).encode(),
+        })
+        expect(page.locator("#trello-summary")).to_have_text("1 to add · 0 skipped · 0 shortened")
+        imported = page.locator('.card[data-id="trello"]')
+        expect(imported).to_have_count(0)
+        page.get_by_role("button", name="Merge Trello cards").click()
+        expect(imported).to_be_visible()
+        expect(welcome).to_be_visible()
+        imported.click()
+        expect(page.locator("#modal-due")).to_contain_text("Due ")
 
 
 def test_move_card_with_keyboard(running_board):

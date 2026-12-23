@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -170,3 +171,13 @@ def test_invalid_restore_does_not_initialize_board(tmp_path):
     with pytest.raises(ValueError, match="Destination card"):
         store.restore_card({"id": "undo", "title": "Undo", "column": "todo"}, "missing")
     assert not path.exists()
+
+
+@pytest.mark.parametrize("revision", ["1", True, -1, 2])
+def test_rejects_invalid_card_revision_metadata(tmp_path, revision):
+    store = BoardStore(tmp_path / "board.json")
+    board = store.load()
+    board["cardRevisions"]["welcome"] = revision
+    store.path.write_text(json.dumps(board))
+    with pytest.raises(RuntimeError, match="invalid board data"):
+        store.load()

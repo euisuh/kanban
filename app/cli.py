@@ -3,13 +3,14 @@
 import argparse
 from getpass import getpass
 import json
-import math
 from pathlib import Path
 import re
+import sys
 from urllib.error import HTTPError
 from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
 
-from .storage import COLUMN_IDS, LIMITS, _validate_card, default_board
+from .storage import LIMITS, default_board
+from .trello import convert_trello
 
 
 def parse_quick_add(raw):
@@ -48,55 +49,10 @@ def markdown(board):
 
 
 def trello_preview(source, mappings):
-    if not isinstance(source, dict) or any(not isinstance(source.get(key), list) for key in ("lists", "cards")):
-        raise ValueError("Trello export requires lists and cards")
-    columns = {}
-    for mapping in mappings:
-        name, _, column = mapping.rpartition("=")
-        if not name or column not in COLUMN_IDS or name in columns:
-            raise ValueError(f"Invalid list mapping: {mapping}")
-        columns[name] = column
-    lists = {}
-    for index, item in enumerate(source["lists"]):
-        if not isinstance(item, dict) or any(not isinstance(item.get(key), str) for key in ("id", "name")):
-            raise ValueError("Invalid Trello list")
-        if item["id"] in lists:
-            raise ValueError("Duplicate Trello list ID")
-        lists[item["id"]] = (index, item["name"], item.get("closed") is True)
-    if columns.keys() - {name for _, name, closed in lists.values() if not closed}:
-        raise ValueError("A mapping names a missing or archived Trello list")
-
-    pending = []
-    ids = set()
-    for item in source["cards"]:
-        if not isinstance(item, dict):
-            raise ValueError("Invalid Trello card")
-        if item.get("closed") is True:
-            continue
-        list_id = item.get("idList")
-        if not isinstance(list_id, str) or list_id not in lists:
-            raise ValueError("Trello card refers to a missing list")
-        index, name, closed = lists[list_id]
-        if closed:
-            continue
-        position = item.get("pos", 0)
-        if type(position) not in (int, float) or (type(position) is float and not math.isfinite(position)):
-            raise ValueError("Invalid Trello card position")
-        card = {
-            "id": item.get("id"), "title": item.get("name"), "notes": item.get("desc", ""),
-            "column": columns.get(name, "backlog"),
-        }
-        card_id = _validate_card(card)
-        if card_id in ids:
-            raise ValueError("Duplicate Trello card ID")
-        ids.add(card_id)
-        pending.append((index, position, card))
-
-    board = default_board()
-    board["cards"] = []
-    for sort_index, (_, _, card) in enumerate(sorted(pending, key=lambda item: item[:2])):
-        board["cards"].append({**card, "sortIndex": sort_index})
-    return board
+    cards, _, _, warnings = convert_trello(source, mappings)
+    for card_id, warning in warnings.items():
+        print(f"Trello card {card_id}: {warning}", file=sys.stderr)
+    return {**default_board(), "cards": cards}
 
 
 def main():
