@@ -266,6 +266,22 @@ class BoardStore:
             self.save(board)
             return card
 
+    def restore_card(self, raw: dict[str, Any], before_id: str | None = None) -> list[dict[str, Any]]:
+        """Re-insert a deleted card keeping its id and timestamps, then place it via move_card."""
+        if not isinstance(raw, dict):
+            raise ValueError("Card object required")
+        with self._lock:
+            board = self.load()
+            if any(card["id"] == raw.get("id") for card in board["cards"]):
+                raise ValueError("Card already exists")
+            board["cards"].append({**raw, "sortIndex": 1 << 30})
+            candidate = self._normalized(board)  # same validation as import
+            if self.demo and len(candidate["cards"]) > DEMO_MAX_CARDS:
+                raise BoardQuotaError(f"Demo board has reached its {DEMO_MAX_CARDS}-card limit")
+            board["cards"] = candidate["cards"]
+            self.save(board)
+            return self.move_card({"id": raw["id"], "column": raw.get("column"), "beforeId": before_id})
+
     def update_card(self, card_id: str, patch: dict[str, Any], *, if_match: str | None = None) -> dict[str, Any]:
         with self._lock:
             board = self.load()

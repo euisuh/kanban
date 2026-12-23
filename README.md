@@ -131,6 +131,7 @@ Set options in `.env` (Docker) or the environment (local):
 | `KANBAN_DATA` | `data/board.json` | Board file used without auth or with one private credential. |
 | `KANBAN_UPLOADS` | `data/.uploads` | Upload root outside the application static files. The container uses `/data/.uploads`. |
 | `KANBAN_BASE_PATH` | — | Serve the board under a sub-path (e.g. `/kanban`) behind a reverse proxy. |
+| `KANBAN_DEMO_RESET_MINUTES` | `0` | Restore the demo board and delete its uploads this often (checked on request). `0` disables. |
 | `KANBAN_DEMO_BASE_PATH` | — | Sub-path that exposes the demo board publicly. Requires an explicit demo credential and a different path from the private mount. |
 | `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
 

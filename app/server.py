@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import secrets
+import time
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,7 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 from urllib.parse import quote, unquote, urlparse
 
-from .storage import BoardConflict, BoardQuotaError, BoardStore, CardNotFound, DEMO_MAX_BYTES, UPLOAD_BACKGROUND_RE
+from .storage import BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, UPLOAD_BACKGROUND_RE
 
 
 ROOT = Path(__file__).resolve().parent
@@ -26,6 +27,7 @@ ALLOWED_UPLOAD_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_UPLOAD_STORAGE_BYTES = 100 * 1024 * 1024  # per board
 MAX_UPLOAD_FILES = 100
+UPLOAD_GRACE_SECONDS = 600  # quota cleanup spares uploads newer than this
 REQUEST_TIMEOUT = 10  # seconds
 MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
 MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
@@ -67,6 +69,26 @@ def _uploads_root(username: str) -> Path:
 
 
 _upload_lock = Lock()
+
+
+_demo_reset_at: dict[str, float] = {}
+
+
+def _reset_demo_if_due(key: str, store: BoardStore, uploads: Path) -> None:
+    """Restore the public demo board every KANBAN_DEMO_RESET_MINUTES (unset/0 = never)."""
+    try:
+        minutes = float(os.environ.get("KANBAN_DEMO_RESET_MINUTES", "0"))
+    except ValueError:
+        return
+    if minutes <= 0 or monotonic() - _demo_reset_at.get(key, 0) < minutes * 60:
+        return
+    _demo_reset_at[key] = monotonic()
+    with _upload_lock:
+        store.save(default_board())
+        if uploads.is_dir() and not uploads.is_symlink():
+            for entry in uploads.iterdir():
+                if entry.is_file() and not entry.is_symlink():
+                    entry.unlink(missing_ok=True)
 
 
 def _background_upload(settings: dict) -> str:
@@ -297,6 +319,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
             with _store_cache_lock:
                 if cache_key not in _store_cache:
                     _store_cache[cache_key] = BoardStore(board_path, demo=demo)
+                    _demo_reset_at[cache_key] = monotonic()
+                elif demo:
+                    _reset_demo_if_due(cache_key, _store_cache[cache_key], _uploads_root(username))
                 return _store_cache[cache_key]
         # no-auth fallback — honour legacy KANBAN_DATA
         if self.__class__.data_root is not None:
@@ -396,6 +421,12 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, imported)
             return
 
+        if path == "/api/cards/restore":
+            payload = self._payload()
+            store.restore_card(payload.get("card"), payload.get("beforeId"))
+            self._json(HTTPStatus.CREATED, {"id": payload["card"]["id"]})
+            return
+
         if path == "/api/cards":
             payload = self._payload()
             priority = payload.get("priority", 4)
@@ -450,9 +481,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
                     if len(files) >= MAX_UPLOAD_FILES or used + len(file_data) > MAX_UPLOAD_STORAGE_BYTES:
                         active = _background_upload(store.load()["settings"])
                         for entry in files:
-                            if entry.name != active:
+                            if entry.name != active and time.time() - entry.stat().st_mtime > UPLOAD_GRACE_SECONDS:
                                 entry.unlink()
-                        files = [entry for entry in files if entry.name == active]
+                        files = [entry for entry in files if entry.exists()]
                         used = sum(entry.stat().st_size for entry in files)
                     if len(files) >= MAX_UPLOAD_FILES or used + len(file_data) > MAX_UPLOAD_STORAGE_BYTES:
                         self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Upload quota exceeded"})

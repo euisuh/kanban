@@ -1,5 +1,7 @@
 # Public demo deployment
 
+Set `KANBAN_DEMO_RESET_MINUTES=60` to wipe visitor edits and uploads hourly.
+
 1. Deploy a tested release behind your TLS proxy. Set `KANBAN_DEMO_BASE_PATH=/kanban/demo`, configure a distinct `KANBAN_DEMO_CREDENTIAL` through the host's existing secret configuration, and set `KANBAN_ORIGIN` to the public origin.
 2. Forward the full demo path to Kanban and verify that the demo mount works anonymously. Verify that the private board still requires its own credentials. Demo data uses the reserved `.demo` directories under the board and upload roots.
 3. Populate the demo using public sample tasks. Export its JSON to a file outside the application's data directory, such as `/srv/kanban/demo-seed.json`. Use a preset background so the seed has no dependency on uploaded files.

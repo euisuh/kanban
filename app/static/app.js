@@ -529,19 +529,14 @@ function showUndo(card) {
     if (toastTimer) clearTimeout(toastTimer);
     toastEl.hidden = true;
     try {
-      const restored = await api("/api/cards", {
+      const siblings = board.cards.filter((c) => c.column === card.column)
+        .sort((x, y) => x.sortIndex - y.sortIndex || x.createdAt - y.createdAt);
+      const next = siblings.find((c) => c.sortIndex >= card.sortIndex);
+      await api("/api/cards/restore", {
         method: "POST",
-        body: JSON.stringify({
-          title:    card.title,
-          notes:    card.notes || "",
-          project:  card.project || "",
-          priority: card.priority,
-          column:   card.column,
-        }),
+        body: JSON.stringify({ card, beforeId: next ? next.id : null }),
       });
-      const withOrder = await updateCard(restored.id, { sortIndex: card.sortIndex ?? 0 }, false);
-      board.cards.push(withOrder);
-      render();
+      await refreshBoard();
     } catch (err) {
       console.error("Undo failed:", err);
       showToast("Undo failed — card could not be restored");

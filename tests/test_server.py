@@ -5,6 +5,8 @@ import http.client
 import json
 import os
 import threading
+import time
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -712,7 +714,7 @@ def test_replacing_background_removes_only_previous_upload(running_board, tmp_pa
     assert raw_request(running_board, "GET", path, {}) == (200, _png_bytes())
 
 
-def test_upload_reclaims_orphans_at_quota(running_board, monkeypatch):
+def test_upload_reclaims_orphans_at_quota(running_board, monkeypatch, tmp_path):
     monkeypatch.setattr(server_module, "MAX_UPLOAD_FILES", 2)
     status, active = upload_request(running_board)
     assert status == 201
@@ -721,6 +723,12 @@ def test_upload_reclaims_orphans_at_quota(running_board, monkeypatch):
     status, orphan = upload_request(running_board)
     assert status == 201
     orphan = json.loads(orphan)["path"]
+    # a fresh upload may belong to another tab that has not applied it yet
+    assert upload_request(running_board)[0] == 413
+    assert raw_request(running_board, "GET", orphan, {})[0] == 200
+    aged = tmp_path / "uploads" / orphan.split("/")[-1]
+    old_time = time.time() - server_module.UPLOAD_GRACE_SECONDS - 5
+    os.utime(aged, (old_time, old_time))
     assert upload_request(running_board)[0] == 201
     assert raw_request(running_board, "GET", orphan, {})[0] == 404
     assert apply_upload(running_board, orphan)[0] == 400
@@ -856,7 +864,7 @@ def test_cli_import_markdown(running_board, tmp_path):
 
 def test_card_patch_rejects_stale_board_etag(running_board):
     port = running_board
-    with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
         conn.request("GET", "/api/board")
         response = conn.getresponse()
         tag = response.getheader("ETag")
@@ -875,7 +883,7 @@ def test_card_patch_rejects_stale_board_etag(running_board):
 def test_events_deliver_new_revision(running_board):
     port = running_board
     assert request(port, "GET", "/api/board")[0] == 200
-    with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
         conn.request("GET", "/api/events", headers={"Last-Event-ID": "1"})
         assert request(port, "POST", "/api/cards", {"title": "Live update"})[0] == 201
         response = conn.getresponse()
@@ -889,7 +897,7 @@ def test_frame_headers_and_demo_background_policy(running_board, monkeypatch, tm
     monkeypatch.setenv("KANBAN_DEMO_CREDENTIAL", "demo:password")
     monkeypatch.setenv("KANBAN_DEMO_BASE_PATH", "/demo")
     for path in ("/", "/api/board", "/demo/", "/demo/api/board"):
-        with http.client.HTTPConnection("127.0.0.1", port, timeout=2) as conn:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
             auth = "Basic " + base64.b64encode(b"owner:password").decode()
             conn.request("GET", path, headers={"Authorization": auth} if not path.startswith("/demo") else {})
             response = conn.getresponse()
@@ -947,3 +955,33 @@ def test_nonfinite_scrim_is_invalid_input(running_board, scrim):
     body = '{"background":{"scrim":' + scrim + '}}'
     headers = {"Content-Type": "application/json"}
     assert raw_request(running_board, "PATCH", "/api/board/settings", headers, body)[0] == 400
+
+
+def test_restore_card_keeps_identity_and_position(running_board):
+    port = running_board
+    ids = [request(port, "POST", "/api/cards", {"title": t, "column": "todo"})[1]["id"] for t in "abc"]
+    card = next(c for c in request(port, "GET", "/api/board")[1]["cards"] if c["id"] == ids[1])
+    assert request(port, "DELETE", f"/api/cards/{ids[1]}")[0] in (200, 204)
+    assert request(port, "POST", "/api/cards/restore", {"card": card, "beforeId": ids[2]})[0] == 201
+    cards = sorted((c for c in request(port, "GET", "/api/board")[1]["cards"] if c["column"] == "todo"),
+                   key=lambda c: c["sortIndex"])
+    assert [c["id"] for c in cards] == ids
+    assert next(c for c in cards if c["id"] == ids[1])["createdAt"] == card["createdAt"]
+    assert len({c["sortIndex"] for c in cards}) == 3
+    assert request(port, "POST", "/api/cards/restore", {"card": card})[0] == 400  # duplicate id
+
+
+
+def test_demo_resets_when_due(tmp_path, monkeypatch):
+    store = server_module.BoardStore(tmp_path / "board.json", demo=True)
+    store.create_card("vandal", "", "todo")
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "a.png").write_bytes(b"x")
+    monkeypatch.setenv("KANBAN_DEMO_RESET_MINUTES", "1")
+    server_module._demo_reset_at["k"] = time.monotonic()
+    server_module._reset_demo_if_due("k", store, uploads)
+    assert len(store.load()["cards"]) == 2 and (uploads / "a.png").exists()  # not due yet
+    server_module._demo_reset_at["k"] = time.monotonic() - 61
+    server_module._reset_demo_if_due("k", store, uploads)
+    assert [c["id"] for c in store.load()["cards"]] == ["welcome"] and not list(uploads.iterdir())
