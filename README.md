@@ -15,9 +15,10 @@ The server is **Python standard library only** — `http.server`, no Flask, no D
 - **Quick-add** — add tasks from the top bar with inline syntax: `Fix login bug @Auth p1 | happens on Safari`
 - **Filters** — search cards by text, filter by project tag or priority
 - **Card detail** — click any card to edit its title, notes, project, and priority
+- **Live sync** — updates appear across tabs and devices on the same board. Concurrent edits to different fields merge, and overlapping edits ask before overwriting.
 - **Board backup** — export or restore a JSON backup from Board settings
 - **Keyboard** — press `/` to search, `n` to quick-add, and `Escape` to dismiss a dialog or cancel a drag
-- **Custom background** — set a background image from a URL or file upload
+- **Custom background** — set a background image from an HTTPS URL or file upload. Demo boards support presets and uploads.
 - **Mobile-friendly** — responsive layout, touch drag, swipe to switch columns
 - **Optional auth** — protect the board with HTTP Basic Auth via one environment variable
 - **Per-user boards** — each authenticated user gets their own `board.json`
@@ -64,17 +65,27 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
+| `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
+| `GET` | `/api/history` | Log of card creations, restores, column moves and deletions: `[{card, from, to, ts, kind}]` with `kind` one of `create`, `move`, `delete`, `restore`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000). The log rolls over to `history.jsonl.1` at 5 MB |
+| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total card-days per column (including time in each card's current column), computed from the whole history log (`history.jsonl.1` and `history.jsonl`). `python -m app.cli flow` prints it |
+| `POST` | `/api/cards/batch` | Add up to 500 cards with caller-chosen IDs in one save (`If-Match` required); existing IDs are skipped |
 | `GET` | `/api/board/export` | Download board JSON |
-| `POST` | `/api/board/import` | Replace the board with a JSON backup, up to 16 MiB |
+| `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
+| `POST` | `/api/board/import` | Replace the board with a JSON backup using its observed `If-Match` (16 MiB, 1 MiB for demo) |
 | `GET` | `/healthz` | Check whether the server is responding, without auth |
 | `POST` | `/api/cards` | Create a card |
 | `PATCH` | `/api/cards/<id>` | Update title, notes, project, priority, column, order |
-| `DELETE` | `/api/cards/<id>` | Delete a card |
-| `PATCH` | `/api/board/move` | Move a card and reorder its destination in one write |
+| `DELETE` | `/api/cards/<id>` | Delete a card with the observed board ETag |
+| `POST` | `/api/cards/restore` | Restore a deleted card and its position |
+| `PATCH` | `/api/board/move` | Move a card and reorder its destination using its observed `If-Match` |
 | `PATCH` | `/api/board/settings` | Update settings (background type/value/fit) |
 | `POST` | `/api/upload` | Upload a background image (multipart) |
 
 For a move, send `{"id":"card-id","column":"doing","beforeId":null}`. Use a destination card ID to insert before it, or `null` to append. The response contains position updates for cards changed in that write. A stale destination card rejects the entire move.
+
+For conditional card edits, send the quoted `ETag` from `GET /api/board` as `If-Match` on the card PATCH. If that card changed after the observed revision, the server returns `409`. Clients can fetch the current board and retry against its ETag. Card PATCH without the header is last-write-wins; move, delete and import require it and return `428` otherwise. The event endpoint sends the revision as the event ID and data. Reconnecting clients can send `Last-Event-ID` and fetch the latest snapshot after a notification.
+
+Card DELETE requires the quoted board `ETag` as `If-Match`. A missing header returns `428`. A stale card revision returns `409` and keeps the card. After deletion, Undo sends the original card to `/api/cards/restore` with an optional `beforeId`. Card validation and placement succeed together or leave the board unchanged.
 
 Send `Content-Type: application/json` for card and board bodies, and multipart form data for uploads. Browser writes must come from the board's origin. CLI requests may omit `Origin`.
 
@@ -102,6 +113,8 @@ For Compose, use the same local image. Compose reads the optional `.env` file an
 KANBAN_IMAGE=kanban-local docker compose up -d --pull never
 ```
 
+For a deployed release, set `KANBAN_IMAGE` to the `ghcr.io/euisuh/kanban@sha256:…` reference in the release workflow summary. Both Compose services use that digest.
+
 ## Running locally (without Docker)
 
 No dependencies beyond Python 3.12+:
@@ -127,12 +140,13 @@ Set options in `.env` (Docker) or the environment (local):
 | `KANBAN_DATA` | `data/board.json` | Board file used without auth or with one private credential. |
 | `KANBAN_UPLOADS` | `data/.uploads` | Upload root outside the application static files. The container uses `/data/.uploads`. |
 | `KANBAN_BASE_PATH` | — | Serve the board under a sub-path (e.g. `/kanban`) behind a reverse proxy. |
+| `KANBAN_DEMO_RESET_MINUTES` | `0` | Restore the demo board and delete its uploads this often (checked on request). `0` disables. |
 | `KANBAN_DEMO_BASE_PATH` | — | Sub-path that exposes the demo board publicly. Requires an explicit demo credential and a different path from the private mount. |
 | `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
 
 For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
 
-Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota.
+Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards, 1 MiB per import request, and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota. The server handles up to 128 concurrent requests. Live sync uses at most 32 of them (4 for the demo board) and 3 per board. A fourth open tab on one board gets a 503 for live sync and falls back to refreshing every 3 seconds. A request must deliver its request line and headers within 10 seconds in total, so a trickling client cannot hold a slot; a reverse proxy with its own header timeout is still advisable on a public host.
 
 Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 100 files or 100 MiB per board. Authenticated uploads are stored under `KANBAN_UPLOADS/.users/<username>/`. For upgrades, re-upload older backgrounds or copy only files with known ownership into the appropriate owner directory. With auth disabled, the single board stores its files directly in the configured upload root. Replacing or removing an uploaded background deletes its previous file after the board is saved. At quota, the server reclaims unreferenced files in that board's upload directory. If a pending upload has been reclaimed, select it again.
 
@@ -151,7 +165,21 @@ python -m app.cli export --format md > TODO.md
 python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 ```
 
-Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Each card is saved separately. If a request fails, earlier cards stay saved and the CLI reports how many it added. Importing the same file again creates duplicates.
+Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Cards go to `POST /api/cards/batch` (500 per request) with IDs derived from the file path, title and occurrence, so repeating an import after a failure, or of the same file, adds only the missing cards. Editing a title makes it a new card.
+
+### Import a Trello board
+
+In **Board settings → Import JSON**, select a Trello board export, then review the counts before selecting **Merge Trello cards**. The merge appends active cards to Backlog and skips archived cards, archived lists, and IDs already on the board. The first named label becomes the project. Additional labels and checklists go into notes. The card modal displays imported due dates, and 24-digit hexadecimal Trello IDs supply creation timestamps. Attachments stay in Trello.
+
+For custom list mapping, generate a Kanban JSON backup locally.
+
+```bash
+python -m app.cli preview-trello trello.json --list 'In Progress=doing' --list 'Finished=done' > preview.json
+```
+
+Unmapped lists go to Backlog. Empty titles become `Untitled`. Titles that exceed the limit continue in notes, and shortened notes end with `…[truncated]`. The CLI reports adjustments per card on stderr. Importing the generated Kanban backup replaces the board, so export the current board first if you want to reverse that replacement. Keep uploaded background files separately.
+
+API clients can POST the Trello export to `/api/board/import?mode=merge&dry-run=1` for counts and an ETag. Repeat `map=<list name>=<column>` to place a Trello list in a column other than Backlog; cards mapped to `done` take `completedAt` from `dateLastActivity`, and the import dialog has a picker per list. A card with an invalid `due` loses only that date. Apply the same export to `/api/board/import?mode=merge` with that ETag in `If-Match`. A stale ETag returns HTTP 409. Backup replacement likewise requires the ETag from the board the client observed before confirming.
 
 ## Project structure
 
@@ -194,9 +222,8 @@ The Monte Carlo forecast samples daily completion counts from those 28 days, inc
 These are deliberate trade-offs for a single-file, no-database board — worth knowing before you deploy it:
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
-- **No real-time sync.** Two browsers editing the same card will overwrite each other; the last write wins. There is no websocket and no polling.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **No stage history, comments, attachments, due dates, or assignees.**
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, with no chart in the UI yet. Lead time starts at the logged creation, so cards that predate the log and imported or batch-added cards are excluded; deleting a finished card keeps its times, moving it out of Done reopens it; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. Restoring a backup of the same cards keeps the log; a backup with a different card set rotates it to `history.jsonl.1`, replacing any older `.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.
@@ -212,7 +239,7 @@ Issues and pull requests are welcome.
 
 ## Releases
 
-Version tags such as `v1.0.0` run CI and then publish the tested Linux amd64 image to GHCR with a matching GitHub release. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
+Version tags such as `v1.0.0` run CI and then publish the tested Linux amd64 image to GHCR with a matching GitHub release. Publication is serialized. Only the highest published stable version is promoted to `latest`. The workflow summary provides the digest for Compose deployments. After the first publish, set the GHCR package visibility to public to enable anonymous pulls. See the [changelog](CHANGELOG.md) and [demo deployment guide](docs/demo.md).
 
 ## Author
 

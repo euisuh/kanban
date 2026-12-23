@@ -45,13 +45,17 @@ export function deliveryForecast(board, now = Date.now() / 1000, random = Math.r
     const historicalWip = board.cards.filter(({ column, createdAt, completedAt }) =>
       (ACTIVE_STAGES.includes(column) || (column === "done" && Number.isFinite(completedAt))) &&
       Number.isFinite(createdAt) && createdAt <= checkpoint &&
-      !(completedAt <= checkpoint)
+      (!Number.isFinite(completedAt) || completedAt > checkpoint)
     ).length;
     if (!historicalWip) continue;
     const predicted = deliveryDays(daily.slice(age, age + LOOKBACK), historicalWip, random);
     if (predicted === null || predicted > age) continue;
     evaluated++;
-    const actual = daily.slice(age - predicted, age).reduce((sum, count) => sum + count, 0);
+    const deadline = checkpoint + predicted * DAY;
+    // Only work that already existed at the checkpoint counts toward the forecast workload.
+    const actual = board.cards.filter(({ column, createdAt, completedAt }) =>
+      column === "done" && createdAt <= checkpoint && completedAt > checkpoint && completedAt <= deadline
+    ).length;
     if (actual >= historicalWip) met++;
   }
   const estimate = Number.isFinite(days)

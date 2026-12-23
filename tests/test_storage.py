@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from app import storage
-from app.storage import BoardQuotaError, BoardStore
+from app.storage import BoardConflict, BoardQuotaError, BoardStore
 
 
 def test_store_creates_default_board(tmp_path: Path) -> None:
@@ -13,6 +14,17 @@ def test_store_creates_default_board(tmp_path: Path) -> None:
 
     assert [column["id"] for column in board["columns"]] == ["backlog", "todo", "doing", "review", "done"]
     assert board["cards"][0]["title"] == "Make the board yours"
+
+
+def test_card_conflict_survives_reopening_store(tmp_path):
+    path = tmp_path / "board.json"
+    store = BoardStore(path)
+    base = store.load()["revision"]
+    store.update_card("welcome", {"notes": "Saved"}, if_match=f'"{base}"')
+    reopened = BoardStore(path)
+    with pytest.raises(BoardConflict):
+        reopened.update_card("welcome", {"notes": "Stale"}, if_match=f'"{base}"')
+    assert reopened.load()["cards"][0]["notes"] == "Saved"
     assert (tmp_path / "board.json").exists()
 
 
@@ -28,7 +40,7 @@ def test_demo_limits_preserve_existing_data_and_allow_shrinking(tmp_path, monkey
     with pytest.raises(BoardQuotaError, match="stored bytes"):
         store.update_card(card["id"], {"notes": "📌" * 21})
     assert path.read_bytes() == before
-    store.delete_card(card["id"])
+    store.delete_card(card["id"], if_match='"{}"'.format(store.load()["revision"]))
     assert path.stat().st_size < len(before) - 1
 
 
@@ -41,7 +53,7 @@ def test_card_lifecycle_persists(tmp_path: Path) -> None:
     assert moved["column"] == "doing"
     assert BoardStore(tmp_path / "board.json").load()["cards"][-1]["notes"] == "Docker first"
 
-    store.delete_card(card["id"])
+    store.delete_card(card["id"], if_match='"{}"'.format(store.load()["revision"]))
 
     assert card["id"] not in {item["id"] for item in store.load()["cards"]}
 
@@ -151,3 +163,108 @@ def test_move_reorders_in_one_save_and_rejects_stale_anchor(tmp_path, monkeypatc
     assert cards[0]["completedAt"] > 0
     assert cards[1]["completedAt"] == first["completedAt"]
     assert "completedAt" not in store.update_card("welcome", {"column": "doing"})
+
+
+def test_invalid_restore_does_not_initialize_board(tmp_path):
+    path = tmp_path / "board.json"
+    store = BoardStore(path)
+    with pytest.raises(ValueError, match="Destination card"):
+        store.restore_card({"id": "undo", "title": "Undo", "column": "todo"}, "missing")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("revision", ["1", True, -1, 2])
+def test_rejects_invalid_card_revision_metadata(tmp_path, revision):
+    store = BoardStore(tmp_path / "board.json")
+    board = store.load()
+    board["cardRevisions"]["welcome"] = revision
+    store.path.write_text(json.dumps(board))
+    with pytest.raises(RuntimeError, match="invalid board data"):
+        store.load()
+
+
+def test_history_reads_backwards_across_chunks_and_honours_since(tmp_path):
+    from app.storage import BoardStore
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    lines = [json.dumps({"card": f"c{i}", "from": None, "to": "todo", "ts": 1000 + i}) for i in range(3000)]
+    store.history_path.write_text("\n".join(lines) + "\n{torn", encoding="utf-8")  # > one 64 KiB chunk
+    assert [e["ts"] for e in store.history(0, 3)] == [3997, 3998, 3999]
+    assert len(store.history(0, 10000)) == 3000
+    assert [e["ts"] for e in store.history(3998, 10000)] == [3998, 3999]
+    assert store.history(0, 0) == []
+
+
+def test_history_log_rolls_over_past_size_cap(tmp_path, monkeypatch):
+    from app import storage
+    store = storage.BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    store.create_card("first", "", "todo")
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    store.create_card("second", "", "todo")
+    assert store.history_path.with_name("history.jsonl.1").exists()
+    assert len(store.history()) == 1
+
+
+def test_flow_stats_lead_cycle_and_restore():
+    from app.flow import DAY, flow_stats
+    ev = lambda card, frm, to, day, kind: {"card": card, "from": frm, "to": to, "ts": day * DAY, "kind": kind}
+    stats = flow_stats([
+        ev("a", None, "todo", 0, "create"), ev("a", "todo", "doing", 1, "move"),
+        ev("a", "doing", None, 2, "delete"), ev("a", None, "doing", 5, "restore"),  # gap not counted
+        ev("a", "doing", "done", 7, "move"),
+        ev("b", None, "todo", 0, "create"),  # unfinished
+    ])
+    assert stats["leadTime"] == {"count": 1, "p50": 7.0, "p85": 7.0}
+    assert stats["cycleTime"]["p85"] == 6.0
+    assert stats["daysInColumn"]["doing"] == 3.0 and stats["daysInColumn"]["todo"] == 1.0
+    assert flow_stats([])["leadTime"] == {"count": 0, "p50": None, "p85": None}
+
+
+def test_flow_stats_delete_keeps_times_and_restore_keeps_completion():
+    from app.flow import DAY, flow_stats
+    ev = lambda frm, to, day, kind: {"card": "a", "from": frm, "to": to, "ts": day * DAY, "kind": kind}
+    base = [ev(None, "todo", 0, "create"), ev("todo", "doing", 1, "move"), ev("doing", "done", 3, "move")]
+    deleted = flow_stats(base + [ev("done", None, 9, "delete")])
+    assert deleted["leadTime"]["count"] == 1 and deleted["cycleTime"]["p50"] == 2.0
+    back = flow_stats(base + [ev("done", None, 9, "delete"), ev(None, "done", 10, "restore")])
+    assert back["leadTime"]["p50"] == 3.0
+    assert flow_stats(base + [ev("done", "doing", 9, "move")])["leadTime"]["count"] == 0
+    assert flow_stats(base + [ev("done", None, 9, "delete"), ev(None, "doing", 10, "restore")])["leadTime"]["count"] == 0
+
+
+def test_flow_stats_counts_time_in_current_column():
+    from app.flow import DAY, flow_stats
+    events = [{"card": "a", "from": None, "to": "doing", "ts": 0, "kind": "create"}]
+    assert flow_stats(events)["daysInColumn"]["doing"] == 0
+    assert flow_stats(events, now=30 * DAY)["daysInColumn"]["doing"] == 30.0
+
+
+def test_merged_done_cards_do_not_get_zero_lead_time(tmp_path):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    cards = [{"id": f"imp{i}", "title": "t", "column": "done", "createdAt": 1600000000, "completedAt": 1650000000}
+             for i in range(3)]
+    store.merge_cards(cards, if_match=f'"{store.revision}"')
+    assert [e["kind"] for e in store.iter_history() if e["card"].startswith("imp")] == ["import"] * 3
+    assert flow_stats(store.iter_history())["leadTime"]["count"] == 0
+
+
+def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monkeypatch):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    card = store.create_card("one", "", "todo")
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    store.create_card("two", "", "todo")  # rotates: `one` creation now lives in history.jsonl.1
+    assert {e["card"] for e in store.iter_history()} >= {card["id"]}
+    monkeypatch.undo()
+    backup = store.load()
+    before = list(store.iter_history())
+    store.import_board(backup, if_match=f'"{store.revision}"')  # same card IDs: log survives
+    assert list(store.iter_history()) == before
+    other = {**backup, "cards": backup["cards"][:1]}
+    store.import_board(other, if_match=f'"{store.revision}"')  # different board: rotated
+    assert store.history_path.with_name("history.jsonl.1").exists()  # old log kept as .1
+    assert store.history() == []

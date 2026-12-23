@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
 
@@ -24,12 +25,12 @@ def test_concurrent_creates_do_not_lose_updates(tmp_path: Path) -> None:
 def test_concurrent_updates_and_deletes_keep_valid_json(tmp_path: Path) -> None:
     store = BoardStore(tmp_path / "board.json")
     ids = [store.create_card(f"c{i}", "", "todo")["id"] for i in range(20)]
-    threads = [Thread(target=store.update_card, args=(i, {"priority": 1})) for i in ids[:10]]
-    threads += [Thread(target=store.delete_card, args=(i,)) for i in ids[10:]]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    if_match = f'"{store.load()["revision"]}"'
+    with ThreadPoolExecutor() as pool:
+        futures = [pool.submit(store.update_card, i, {"priority": 1}) for i in ids[:10]]
+        futures += [pool.submit(store.delete_card, i, if_match=if_match) for i in ids[10:]]
+        for future in futures:
+            future.result()
     board = json.loads((tmp_path / "board.json").read_text())
     remaining = {c["id"]: c for c in board["cards"]}
     assert all(remaining[i]["priority"] == 1 for i in ids[:10])

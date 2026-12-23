@@ -36,15 +36,17 @@ test("Monte Carlo forecast scores historical deadlines against later completions
   const now = 100 * day;
   const board = {
     cards: [
-      { column: "review", createdAt: now - 57 * day }, { column: "backlog" },
+      { column: "review", createdAt: now - 0.5 * day }, { column: "backlog" },
       ...Array.from({ length: 77 }, (_, i) => ({
-        column: "done", createdAt: now - (i + 7.5) * day, completedAt: now - (i + 7.5) * day,
+        column: "done", createdAt: now - (i + 8) * day, completedAt: now - (i + 7.5) * day,
       })),
     ],
   };
   const result = deliveryForecast(board, now, () => 0.5);
   assert.match(result, /85%.*within 1 day/);
-  assert.match(result, /7\/8 deadlines met/);
+  assert.match(result, /7\/7 deadlines met/);
+  board.cards[0].completedAt = null;
+  assert.equal(deliveryForecast(board, now, () => 0.5), result);
 });
 
 test("Monte Carlo forecast handles sparse data and a deadline beyond the simulation horizon", () => {
@@ -74,4 +76,18 @@ test("historical deadlines use the work unfinished at the checkpoint", () => {
     done(7.5, 7.5), done(8.5, 8.5), done(9.5, 9.5),
   ] };
   assert.match(deliveryForecast(board, now, () => 0), /0\/1 deadlines met/);
+});
+
+test("backtest ignores completions of cards created after the checkpoint", () => {
+  const day = 86400;
+  const now = 100 * day;
+  const board = { cards: [
+    { column: "review", createdAt: now - 57 * day },
+    // each done card is created and finished after any checkpoint that could count it
+    ...Array.from({ length: 77 }, (_, i) => ({
+      column: "done", createdAt: now - (i + 7.5) * day, completedAt: now - (i + 7.5) * day,
+    })),
+  ] };
+  const result = deliveryForecast(board, now, () => 0.5);
+  assert.match(result, /0\/\d+ deadlines met/);
 });

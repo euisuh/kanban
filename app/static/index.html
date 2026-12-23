@@ -108,6 +108,7 @@
           <div class="field">
             <label for="modal-notes">Note</label>
             <textarea id="modal-notes" placeholder="Add more detail…"></textarea>
+            <small id="modal-due" hidden></small>
           </div>
           <div class="row2">
             <div class="field">
@@ -162,6 +163,13 @@
         <div class="sheet-foot">
           <a class="btn ghost" href="api/board/export">Export JSON</a>
           <button class="btn ghost" id="board-import" type="button">Import JSON</button>
+        </div>
+        <div id="trello-preview" hidden>
+          <div id="trello-map"></div>
+          <div class="sheet-foot">
+            <span id="trello-summary" role="status"></span>
+            <button class="btn primary" id="trello-apply" type="button">Merge Trello cards</button>
+          </div>
         </div>
         <input type="file" id="board-import-file" accept=".json,application/json" hidden>
         <input class="sr-file" type="file" id="bg-file-input" accept="image/jpeg,image/png,image/webp,image/gif" />

@@ -33,22 +33,50 @@ function projectColor(name) {
 
 // ── API ───────────────────────────────────────────────────────
 
-async function api(path, options = {}) {
-  const res = await fetch(mountedPath(path, document.baseURI), {
-    headers: { "content-type": "application/json" },
-    ...options,
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || res.statusText);
+let pendingWrites = 0;
+let writeGeneration = 0;
+let forceRefresh = false;
+
+async function api(path, { headers, readTag = false, ...options } = {}) {
+  const previousTag = boardTag;
+  if (options.method) {
+    pendingWrites++;
+    writeGeneration++;
   }
-  if (res.status === 204) return null;
-  return res.json();
+  try {
+    const res = await fetch(mountedPath(path, document.baseURI), {
+      ...options,
+      headers: { "content-type": "application/json", ...headers },
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({ error: res.statusText }));
+      throw Object.assign(new Error(body.error || res.statusText), { status: res.status });
+    }
+    const body = res.status === 204 ? null : await res.json();
+    const etag = res.headers.get("etag");
+    if (options.method && !readTag && etag) {
+      if (previousTag && boardTag === previousTag
+          && BigInt(etag.slice(1, -1)) === BigInt(previousTag.slice(1, -1)) + 1n) {
+        boardTag = etag;
+      } else {
+        forceRefresh = true;
+        scheduleRefresh();
+      }
+    }
+    if (path === "/api/board" || readTag) {
+      return { body, etag, demo: res.headers.has("x-kanban-demo") };
+    }
+    return body;
+  } finally {
+    if (options.method) pendingWrites--;
+  }
 }
 
 // ── State ─────────────────────────────────────────────────────
 
 let board = { settings: { background: { type: "none", value: "", fit: "cover" } }, columns: [], cards: [] };
+let boardTag = null;
+let demoBoard = false;
 let dragId = null;
 let movePending = false;
 let dropInfo = null;   // { colId, beforeId, index }
@@ -431,7 +459,11 @@ async function onPointerUp(e) {
   const { id, info } = drop;
   if (info && info.beforeId !== id) {
     try { await moveCard(id, info.colId, info.beforeId); }
-    catch (err) { showToast(err.message); render(); }
+    catch (err) {
+      scheduleRefresh();
+      showToast(err.message);
+      render();
+    }
   } else {
     render();
   }
@@ -460,9 +492,10 @@ function beginDrag(e, cardId, fromGrip) {
 
 // ── CRUD ──────────────────────────────────────────────────────
 
-async function updateCard(id, patch, shouldRender = true) {
+async function updateCard(id, patch, shouldRender = true, etag = null) {
   const updated = await api(`/api/cards/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    headers: etag ? { "If-Match": etag } : {},
     body: JSON.stringify(patch),
   });
   board.cards = board.cards.map((c) => (c.id === id ? updated : c));
@@ -470,23 +503,15 @@ async function updateCard(id, patch, shouldRender = true) {
   return updated;
 }
 
-async function deleteCard(id) {
-  const removed = board.cards.find((c) => c.id === id);
-  if (!removed) return;
-  if (activeCardId === id) closeModal();
-  await api(`/api/cards/${encodeURIComponent(id)}`, { method: "DELETE" });
-  board.cards = board.cards.filter((c) => c.id !== id);
-  render();
-  showUndo(removed);
-}
-
 async function moveCard(id, colId, beforeId) {
   movePending = true;
   try {
     const changed = await api("/api/board/move", {
       method: "PATCH",
+      headers: { "If-Match": boardTag },
       body: JSON.stringify({ id, column: colId, beforeId }),
     });
+    if (!changed.length) scheduleRefresh();
     const positions = new Map(changed.map((card) => [card.id, card]));
     board.cards = board.cards.map((card) => ({ ...card, ...positions.get(card.id) }));
     render();
@@ -511,19 +536,14 @@ function showUndo(card) {
     if (toastTimer) clearTimeout(toastTimer);
     toastEl.hidden = true;
     try {
-      const restored = await api("/api/cards", {
+      const siblings = board.cards.filter((c) => c.column === card.column)
+        .sort((x, y) => x.sortIndex - y.sortIndex || x.createdAt - y.createdAt);
+      const next = siblings.find((c) => c.sortIndex >= card.sortIndex);
+      await api("/api/cards/restore", {
         method: "POST",
-        body: JSON.stringify({
-          title:    card.title,
-          notes:    card.notes || "",
-          project:  card.project || "",
-          priority: card.priority,
-          column:   card.column,
-        }),
+        body: JSON.stringify({ card, beforeId: next ? next.id : null }),
       });
-      const withOrder = await updateCard(restored.id, { sortIndex: card.sortIndex ?? 0 }, false);
-      board.cards.push(withOrder);
-      render();
+      await refreshBoard();
     } catch (err) {
       console.error("Undo failed:", err);
       showToast("Undo failed — card could not be restored");
@@ -556,6 +576,8 @@ const modalSave     = document.getElementById("modal-save");
 const modalDelete   = document.getElementById("modal-delete");
 
 let modalDraft = null;
+let modalBase = null;
+let modalTag = null;
 let modalRevision = 0;
 
 function openModal(cardId) {
@@ -563,6 +585,8 @@ function openModal(cardId) {
   if (!card) return;
   activeCardId = cardId;
   modalDraft = { ...card };
+  modalBase = card;
+  modalTag = boardTag;
   modalRevision++;
 
   modalColumn.replaceChildren(...board.columns.map((col) => new Option(col.title, col.id)));
@@ -570,6 +594,10 @@ function openModal(cardId) {
 
   modalTitle.value = card.title;
   modalNotes.value  = card.notes || "";
+  const due = document.getElementById("modal-due");
+  const dueDate = card.due && new Date(card.due);
+  due.hidden = !dueDate || Number.isNaN(dueDate.getTime());
+  due.textContent = due.hidden ? "" : `Due ${dueDate.toLocaleString()}`;
 
   // project chips
   const projects = [...new Set(board.cards.map((c) => c.project).filter(Boolean))].sort();
@@ -621,25 +649,48 @@ function closeModal() {
   boardEl.querySelector(`.card[data-id="${CSS.escape(activeCardId)}"] .title`)?.focus();
   activeCardId = null;
   modalDraft = null;
+  modalBase = null;
   modalRevision++;
 }
 
 async function saveModal() {
-  if (!modalDraft || !activeCardId) return;
+  if (!modalDraft || !activeCardId || modalSave.disabled) return;
   const revision = modalRevision;
-  const title = modalTitle.value.trim() || "Untitled";
-  const notes = modalNotes.value;
+  const id = activeCardId;
+  const base = modalBase;
+  const fields = {
+    title: modalTitle.value.trim() || "Untitled",
+    notes: modalNotes.value.trim(),
+    project: modalDraft.project || "",
+    priority: modalDraft.priority,
+    column: modalColumn.value,
+  };
+  const patch = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== base[key]));
+  if (!Object.keys(patch).length) {
+    closeModal();
+    return;
+  }
+  modalSave.disabled = true;
   try {
-    await updateCard(activeCardId, {
-      title,
-      notes,
-      project:  modalDraft.project || "",
-      priority: modalDraft.priority,
-      ...(modalColumn.value !== modalDraft.column ? { column: modalColumn.value } : {}),
-    });
+    try {
+      await updateCard(id, patch, true, modalTag);
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      const { body, etag } = await api("/api/board");
+      if (revision !== modalRevision) return;
+      const latest = body.cards.find((card) => card.id === id);
+      if (!latest) throw new Error("This card was deleted. Your draft is still open.");
+      const conflicts = Object.keys(patch).filter((key) => latest[key] !== base[key] && latest[key] !== patch[key]);
+      if (conflicts.length && !window.confirm(
+        `Another editor changed: ${conflicts.join(", ")}. Apply your changes anyway?`
+      )) return;
+      await updateCard(id, patch, true, etag);
+    }
     if (revision === modalRevision) closeModal();
   } catch (err) {
     showToast(err.message);
+  } finally {
+    modalSave.disabled = false;
   }
 }
 
@@ -650,10 +701,29 @@ modalClose.addEventListener("click", closeModal);
 modalCancel.addEventListener("click", closeModal);
 modalSave.addEventListener("click", saveModal);
 modalDelete.addEventListener("click", async () => {
-  if (!activeCardId) return;
+  if (!activeCardId || modalDelete.disabled) return;
   const id = activeCardId;
-  closeModal();
-  await deleteCard(id);
+  const removed = modalBase;
+  const revision = modalRevision;
+  modalDelete.disabled = true;
+  try {
+    await api(`/api/cards/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "If-Match": modalTag },
+    });
+    if (activeCardId === id) closeModal();
+    board.cards = board.cards.filter((card) => card.id !== id);
+    render();
+    showUndo(removed);
+  } catch (err) {
+    if (err.status === 409 || err.status === 404) {
+      if (revision === modalRevision) closeModal();
+      scheduleRefresh();
+    }
+    showToast(err.message);
+  } finally {
+    modalDelete.disabled = false;
+  }
 });
 modalOverlay.addEventListener("mousedown", (e) => {
   if (e.target === modalOverlay) closeModal();
@@ -722,6 +792,7 @@ function renderBgPanel() {
   modesDiv.className = "bg-modes";
 
   for (const m of modes) {
+    if (demoBoard && m.id === "url") continue;
     const btn = document.createElement("button");
     btn.className = "bg-mode";
     btn.type = "button";
@@ -864,6 +935,7 @@ function closeBgPanel() {
   bgRevision++;
   _bgFileToken++;
   bgOverlay.hidden = true;
+  clearTrelloPreview();
 }
 
 function dataUrlToBlob(dataUrl) {
@@ -933,25 +1005,107 @@ bgOverlay.addEventListener("mousedown", (e) => {
 
 const importButton = document.getElementById("board-import");
 const importFile = document.getElementById("board-import-file");
+const trelloPreview = document.getElementById("trello-preview");
+const trelloSummary = document.getElementById("trello-summary");
+const trelloApply = document.getElementById("trello-apply");
+const trelloMap = document.getElementById("trello-map");
+const trelloColumns = ["backlog", "todo", "doing", "review", "done"];
+const trelloMergePath = "/api/board/import?mode=merge";
+let trelloDraft = null;
+
+function clearTrelloPreview() {
+  trelloDraft = null;
+  trelloPreview.hidden = true;
+  trelloMap.replaceChildren();
+}
+
+// Per-list column choice; unmapped lists land in Backlog. Re-runs the dry run on change.
+async function previewTrello(source, query, revision) {
+  const { body, etag } = await api(trelloMergePath + "&dry-run=1" + query, {
+    method: "POST", body: source, readTag: true,
+  });
+  if (revision !== bgRevision) return;
+  trelloSummary.textContent = `${body.added} to add · ${body.skipped} skipped · ${body.truncated} shortened`;
+  trelloDraft = { source, etag, query };
+  trelloApply.disabled = body.added === 0;
+  trelloPreview.hidden = false;
+}
+
+function buildTrelloMap(source, lists, revision) {
+  const choices = new Map();
+  trelloMap.replaceChildren(...lists.map((name) => {
+    const label = document.createElement("label");
+    label.textContent = name + " → ";
+    const select = document.createElement("select");
+    for (const id of trelloColumns) select.add(new Option(id, id));
+    select.addEventListener("change", async () => {
+      choices.set(name, select.value);
+      const query = [...choices].map(([n, c]) => "&map=" + encodeURIComponent(`${n}=${c}`)).join("");
+      try { await previewTrello(source, query, revision); } catch (err) { showToast(err.message); }
+    });
+    label.append(select);
+    return label;
+  }));
+}
+
 importButton.addEventListener("click", () => importFile.click());
 importFile.addEventListener("change", async () => {
   const [file] = importFile.files;
   importFile.value = "";
-  if (!file || !window.confirm("Replace this board with the selected backup?")) return;
+  if (!file) return;
 
   const revision = bgRevision;
+  const observedTag = boardTag;
+  clearTrelloPreview();
   importButton.disabled = true;
   try {
-    if (file.size > 16 * 1024 * 1024) throw new Error("Backup exceeds 16 MiB");
-    board = await api("/api/board/import", { method: "POST", body: await file.text() });
+    const limit = demoBoard ? 1 : 16;
+    if (file.size > limit * 1024 * 1024) throw new Error(`Import exceeds ${limit} MiB`);
+    const source = await file.text();
+    const parsed = JSON.parse(source);
+    if (revision !== bgRevision) return;
+    if (Array.isArray(parsed?.lists)) {
+      await previewTrello(source, "", revision);
+      buildTrelloMap(source, parsed.lists.filter((l) => l && !l.closed && typeof l.name === "string").map((l) => l.name), revision);
+      return;
+    }
+    if (!window.confirm("Replace this board with the selected backup?")) return;
+    const { body, etag } = await api("/api/board/import", {
+      method: "POST", headers: { "If-Match": observedTag }, body: source, readTag: true,
+    });
+    board = body;
+    boardTag = etag;
     applyBg(board.settings);
     render();
     if (revision === bgRevision) closeBgPanel();
+    scheduleRefresh();
     showToast("Board imported");
   } catch (err) {
     showToast(err.message);
   } finally {
     importButton.disabled = false;
+  }
+});
+
+trelloApply.addEventListener("click", async () => {
+  if (!trelloDraft) return;
+  const { source, etag, query } = trelloDraft;
+  const revision = bgRevision;
+  trelloApply.disabled = true;
+  importButton.disabled = true;
+  try {
+    const { body } = await api(trelloMergePath + query, {
+      method: "POST", headers: { "If-Match": etag }, body: source, readTag: true,
+    });
+    if (revision === bgRevision) closeBgPanel();
+    scheduleRefresh();
+    showToast(`Trello import added ${body.added} cards`);
+  } catch (err) {
+    if (revision === bgRevision && err.status === 409) clearTrelloPreview();
+    showToast(err.message);
+  } finally {
+    importButton.disabled = false;
+    if (trelloDraft) trelloApply.disabled = false;
   }
 });
 
@@ -1087,16 +1241,54 @@ function cssUrl(str) {
 
 // ── Boot ──────────────────────────────────────────────────────
 
-async function boot() {
-  board = await api("/api/board");
-  if (board.settings) applyBg(board.settings);
-
-  // apply saved theme if stored in board settings (optional extension)
-  // Default is light from html attr
-  render();
+let refreshTimer;
+function scheduleRefresh(delay = 0) {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    refreshBoard().catch(() => scheduleRefresh(3000));
+  }, delay);
 }
 
-boot().catch((err) => {
+async function refreshBoard() {
+  const generation = writeGeneration;
+  const previousTag = boardTag;
+  if (pendingWrites || dragState || !bgOverlay.hidden) {
+    scheduleRefresh(250);
+    return;
+  }
+  const snapshot = await api("/api/board");
+  if (generation !== writeGeneration || previousTag !== boardTag || dragState || !bgOverlay.hidden) {
+    scheduleRefresh(250);
+    return;
+  }
+  if (snapshot.etag === boardTag && !forceRefresh) return;
+  forceRefresh = false;
+  const firstSnapshot = boardTag === null;
+  board = snapshot.body;
+  boardTag = snapshot.etag;
+  if (firstSnapshot) connectEvents();
+  demoBoard = snapshot.demo;
+  applyBg(board.settings);
+  const focusedCard = document.activeElement?.closest(".card");
+  render();
+  if (focusedCard) boardEl.querySelector(`.card[data-id="${CSS.escape(focusedCard.dataset.id)}"] .title`)?.focus();
+}
+
+function connectEvents() {
+  const events = new EventSource(mountedPath(`/api/events?${boardTag.slice(1, -1)}`, document.baseURI));
+  events.onmessage = ({ data }) => {
+    if (`"${data}"` !== boardTag) scheduleRefresh();
+  };
+  events.onerror = () => {
+    if (events.readyState === EventSource.CLOSED) {
+      scheduleRefresh();
+      setTimeout(connectEvents, 3000);
+    }
+  };
+}
+
+refreshBoard().catch((err) => {
   const p = document.createElement("p");
   p.style.cssText = "color:var(--p1);padding:20px";
   p.textContent = err.message;
