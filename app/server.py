@@ -18,7 +18,7 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .storage import BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, UPLOAD_BACKGROUND_RE
+from .storage import BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, UPLOAD_BACKGROUND_RE
 from .trello import convert_trello
 
 
@@ -384,7 +384,15 @@ class KanbanHandler(BaseHTTPRequestHandler):
                        etag=f'"{revision}"')
             return
         if path == "/api/history":
-            self._json(HTTPStatus.OK, store.history(), send_body=send_body)
+            query = parse_qs(parsed.query)
+            try:
+                since = int(query.get("since", ["0"])[0])
+                limit = int(query.get("limit", [str(HISTORY_DEFAULT_LIMIT)])[0])
+            except ValueError:
+                raise ValueError("since and limit must be integers") from None
+            if since < 0 or not 0 < limit <= HISTORY_MAX_LIMIT:
+                raise ValueError(f"since >= 0 and 1 <= limit <= {HISTORY_MAX_LIMIT} required")
+            self._json(HTTPStatus.OK, store.history(since, limit), send_body=send_body)
             return
         if path == "/api/events" and send_body:
             self._events(store, parsed.query)
@@ -447,13 +455,13 @@ class KanbanHandler(BaseHTTPRequestHandler):
             options = parse_qs(parsed.query, keep_blank_values=True)
             if options.get("mode") == ["merge"]:
                 dry_run = options.get("dry-run") == ["1"]
-                if set(options) - {"mode", "dry-run"} or ("dry-run" in options and not dry_run):
+                if set(options) - {"mode", "dry-run", "map"} or ("dry-run" in options and not dry_run):
                     raise ValueError("Invalid Trello merge options")
                 if_match = self.headers.get("If-Match")
                 if not dry_run and if_match is None:
                     self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Merge requires an If-Match revision"})
                     return
-                cards, skipped, truncated, _ = convert_trello(payload, [])
+                cards, skipped, truncated, _ = convert_trello(payload, options.get("map", []))
                 added, revision = store.merge_cards(cards, if_match=None if dry_run else if_match)
                 self._json(HTTPStatus.OK, {
                     "added": len(added), "skipped": skipped + len(cards) - len(added),

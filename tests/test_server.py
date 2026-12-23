@@ -1291,3 +1291,43 @@ def test_trello_merge_accepts_millisecond_z_due(running_board):
               "labels": [], "checklists": []}
     status, _ = request(port, "POST", "/api/board/import?mode=merge&dry-run=1", source)
     assert status == 200
+
+
+def test_history_logs_first_card_on_emptied_board(running_board):
+    port = running_board
+    request(port, "GET", "/api/board")
+    assert delete_request(port, "/api/cards/welcome")[0] in (200, 204)
+    _, card = request(port, "POST", "/api/cards", {"title": "First", "column": "todo"})
+    request(port, "PATCH", f"/api/cards/{card['id']}", {"column": "doing"})
+    _, events = request(port, "GET", "/api/history")
+    assert [(e["from"], e["to"]) for e in events if e["card"] == card["id"]] == [(None, "todo"), ("todo", "doing")]
+
+
+def test_history_limit_since_and_rotation_on_replace(running_board):
+    port = running_board
+    request(port, "GET", "/api/board")
+    for i in range(3):
+        request(port, "POST", "/api/cards", {"title": f"c{i}", "column": "todo"})
+    _, events = request(port, "GET", "/api/history?limit=2")
+    assert len(events) == 2
+    assert request(port, "GET", "/api/history?since=9999999999")[1] == []
+    assert request(port, "GET", "/api/history?limit=0")[0] == 400
+    assert request(port, "GET", "/api/history?limit=x")[0] == 400
+    _, backup = request(port, "GET", "/api/board/export")
+    assert request(port, "POST", "/api/board/import", backup, if_match=board_etag(port))[0] == 200
+    assert request(port, "GET", "/api/history")[1] == []
+
+
+def test_trello_merge_maps_lists_and_drops_bad_due(running_board):
+    port = running_board
+    source = {"lists": [{"id": "l", "name": "Done", "closed": False}],
+              "cards": [{"id": "5f" * 12, "idList": "l", "name": "Ship", "desc": "", "closed": False,
+                         "pos": 1, "due": "2024-01-15", "dateLastActivity": "2024-02-01T00:00:00.000Z",
+                         "idLabels": []}],
+              "labels": [], "checklists": []}
+    path = "/api/board/import?mode=merge"
+    assert request(port, "POST", path + "&map=Done%3Ddone", source, if_match=board_etag(port))[0] == 200
+    _, board = request(port, "GET", "/api/board")
+    card = next(c for c in board["cards"] if c["id"] == "5f" * 12)
+    assert card["column"] == "done" and card["completedAt"] == 1706745600 and "due" not in card
+    assert request(port, "POST", path + "&dry-run=1&map=Nope%3Ddone", source)[0] == 400

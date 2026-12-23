@@ -3,7 +3,9 @@
 import math
 import re
 
-from .storage import CARD_ID_RE, COLUMN_IDS, LIMITS, _validate_card
+from datetime import datetime
+
+from .storage import CARD_ID_RE, COLUMN_IDS, LIMITS, _validate_card, _validate_due
 
 
 def convert_trello(source, mappings):
@@ -107,7 +109,18 @@ def convert_trello(source, mappings):
         if re.fullmatch(r"[0-9a-fA-F]{24}", card_id) and int(card_id[:8], 16):
             card["createdAt"] = int(card_id[:8], 16)
         if item.get("due") is not None:
-            card["due"] = item["due"]
+            try:
+                _validate_due(item["due"])
+                card["due"] = item["due"]
+            except ValueError:
+                issues.append("invalid due date dropped")
+        if card["column"] == "done":
+            try:  # best available completion time; lets the forecast see imported work
+                stamp = int(datetime.fromisoformat(item["dateLastActivity"].replace("Z", "+00:00")).timestamp())
+                if stamp > 0:
+                    card["completedAt"] = stamp
+            except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+                pass
         _validate_card(card)
         if issues:
             warnings[card_id] = "; ".join(issues)

@@ -1008,12 +1008,44 @@ const importFile = document.getElementById("board-import-file");
 const trelloPreview = document.getElementById("trello-preview");
 const trelloSummary = document.getElementById("trello-summary");
 const trelloApply = document.getElementById("trello-apply");
+const trelloMap = document.getElementById("trello-map");
+const trelloColumns = ["backlog", "todo", "doing", "review", "done"];
 const trelloMergePath = "/api/board/import?mode=merge";
 let trelloDraft = null;
 
 function clearTrelloPreview() {
   trelloDraft = null;
   trelloPreview.hidden = true;
+  trelloMap.replaceChildren();
+}
+
+// Per-list column choice; unmapped lists land in Backlog. Re-runs the dry run on change.
+async function previewTrello(source, query, revision) {
+  const { body, etag } = await api(trelloMergePath + "&dry-run=1" + query, {
+    method: "POST", body: source, readTag: true,
+  });
+  if (revision !== bgRevision) return;
+  trelloSummary.textContent = `${body.added} to add · ${body.skipped} skipped · ${body.truncated} shortened`;
+  trelloDraft = { source, etag, query };
+  trelloApply.disabled = body.added === 0;
+  trelloPreview.hidden = false;
+}
+
+function buildTrelloMap(source, lists, revision) {
+  const choices = new Map();
+  trelloMap.replaceChildren(...lists.map((name) => {
+    const label = document.createElement("label");
+    label.textContent = name + " → ";
+    const select = document.createElement("select");
+    for (const id of trelloColumns) select.add(new Option(id, id));
+    select.addEventListener("change", async () => {
+      choices.set(name, select.value);
+      const query = [...choices].map(([n, c]) => "&map=" + encodeURIComponent(`${n}=${c}`)).join("");
+      try { await previewTrello(source, query, revision); } catch (err) { showToast(err.message); }
+    });
+    label.append(select);
+    return label;
+  }));
 }
 
 importButton.addEventListener("click", () => importFile.click());
@@ -1033,14 +1065,8 @@ importFile.addEventListener("change", async () => {
     const parsed = JSON.parse(source);
     if (revision !== bgRevision) return;
     if (Array.isArray(parsed?.lists)) {
-      const { body, etag } = await api(trelloMergePath + "&dry-run=1", {
-        method: "POST", body: source, readTag: true,
-      });
-      if (revision !== bgRevision) return;
-      trelloSummary.textContent = `${body.added} to add · ${body.skipped} skipped · ${body.truncated} shortened`;
-      trelloDraft = { source, etag };
-      trelloApply.disabled = body.added === 0;
-      trelloPreview.hidden = false;
+      await previewTrello(source, "", revision);
+      buildTrelloMap(source, parsed.lists.filter((l) => l && !l.closed && typeof l.name === "string").map((l) => l.name), revision);
       return;
     }
     if (!window.confirm("Replace this board with the selected backup?")) return;
@@ -1063,12 +1089,12 @@ importFile.addEventListener("change", async () => {
 
 trelloApply.addEventListener("click", async () => {
   if (!trelloDraft) return;
-  const { source, etag } = trelloDraft;
+  const { source, etag, query } = trelloDraft;
   const revision = bgRevision;
   trelloApply.disabled = true;
   importButton.disabled = true;
   try {
-    const { body } = await api(trelloMergePath, {
+    const { body } = await api(trelloMergePath + query, {
       method: "POST", headers: { "If-Match": etag }, body: source, readTag: true,
     });
     if (revision === bgRevision) closeBgPanel();

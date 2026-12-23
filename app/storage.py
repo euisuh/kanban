@@ -23,6 +23,8 @@ DEFAULT_COLUMNS = [
 ]
 
 COLUMN_IDS = tuple(column["id"] for column in DEFAULT_COLUMNS)
+HISTORY_DEFAULT_LIMIT = 1000
+HISTORY_MAX_LIMIT = 10000
 
 UPLOAD_BACKGROUND_RE = re.compile(r"^/uploads/[0-9a-fA-F]+\.(?:jpg|jpeg|png|webp|gif)$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -174,7 +176,8 @@ class BoardStore:
     def save(self, board: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
         with self.lock:
             board = self._normalized(board)
-            previous = self.load() if self.path.exists() else {"revision": 0, "cards": [], "cardRevisions": {}}
+            existed = self.path.exists()
+            previous = self.load() if existed else {"revision": 0, "cards": [], "cardRevisions": {}}
             revision = max(previous["revision"], self._revision or 0) + 1
             old_cards = {} if replace else {card["id"]: card for card in previous["cards"]}
             board["revision"] = revision
@@ -212,8 +215,11 @@ class BoardStore:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
             self._revision = board["revision"]
-            if not replace and not self.demo and previous["cards"]:
-                self._log_moves(previous["cards"], board["cards"])
+            if not self.demo:
+                if replace:
+                    self._rotate_history()
+                elif existed:  # a new file's first save is not a creation event; an empty board's is
+                    self._log_moves(previous["cards"], board["cards"])
             self._changed.notify_all()
             return board
 
@@ -237,19 +243,28 @@ class BoardStore:
             except OSError:
                 pass  # history must never fail a board write
 
-    def history(self) -> list[dict[str, Any]]:
-        with self.lock:
-            try:
-                lines = self.history_path.read_text(encoding="utf-8").splitlines()
-            except FileNotFoundError:
-                return []
+    def _rotate_history(self) -> None:
+        """A restored backup invalidates logged card IDs: keep the old log as history.jsonl.1."""
+        try:
+            os.replace(self.history_path, self.history_path.with_name("history.jsonl.1"))
+        except OSError:
+            pass  # no log yet, or best effort
+
+    def history(self, since: int = 0, limit: int = HISTORY_DEFAULT_LIMIT) -> list[dict[str, Any]]:
+        """Last `limit` events with ts >= since. Reads outside the board lock; appends are best effort."""
+        try:
+            lines = self.history_path.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
         events = []
         for line in lines:
             try:
-                events.append(json.loads(line))
+                event = json.loads(line)
             except json.JSONDecodeError:
                 continue  # skip a torn trailing line
-        return events
+            if isinstance(event, dict) and event.get("ts", 0) >= since:
+                events.append(event)
+        return events[-limit:] if limit else []
 
     @property
     def revision(self) -> int:

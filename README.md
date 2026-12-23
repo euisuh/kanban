@@ -66,7 +66,7 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
 | `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
-| `GET` | `/api/history` | Append-only log of card creations, column moves and deletions: `[{card, from, to, ts}]` |
+| `GET` | `/api/history` | Log of card creations, column moves and deletions: `[{card, from, to, ts}]`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000) |
 | `GET` | `/api/board/export` | Download board JSON |
 | `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
 | `POST` | `/api/board/import` | Replace the board with a JSON backup using its observed `If-Match` (16 MiB, 1 MiB for demo) |
@@ -177,7 +177,7 @@ python -m app.cli preview-trello trello.json --list 'In Progress=doing' --list '
 
 Unmapped lists go to Backlog. Empty titles become `Untitled`. Titles that exceed the limit continue in notes, and shortened notes end with `…[truncated]`. The CLI reports adjustments per card on stderr. Importing the generated Kanban backup replaces the board, so export the current board first if you want to reverse that replacement. Keep uploaded background files separately.
 
-API clients can POST the Trello export to `/api/board/import?mode=merge&dry-run=1` for counts and an ETag. Apply the same export to `/api/board/import?mode=merge` with that ETag in `If-Match`. A stale ETag returns HTTP 409. Backup replacement likewise requires the ETag from the board the client observed before confirming.
+API clients can POST the Trello export to `/api/board/import?mode=merge&dry-run=1` for counts and an ETag. Repeat `map=<list name>=<column>` to place a Trello list in a column other than Backlog; cards mapped to `done` take `completedAt` from `dateLastActivity`, and the import dialog has a picker per list. A card with an invalid `due` loses only that date. Apply the same export to `/api/board/import?mode=merge` with that ETag in `If-Match`. A stale ETag returns HTTP 409. Backup replacement likewise requires the ETag from the board the client observed before confirming.
 
 ## Project structure
 
@@ -221,7 +221,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on, with no chart yet. It is skipped on the demo board and on backup replacement. There are no comments, attachments, or assignees.** Imported due dates are read-only.
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on, with no chart yet. It is skipped on the demo board. A backup replacement rotates it to `history.jsonl.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.
