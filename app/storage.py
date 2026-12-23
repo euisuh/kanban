@@ -24,6 +24,7 @@ DEFAULT_COLUMNS = [
 
 COLUMN_IDS = tuple(column["id"] for column in DEFAULT_COLUMNS)
 HISTORY_DEFAULT_LIMIT = 1000
+HISTORY_MAX_BYTES = 5 * 1024 * 1024  # past this the log moves to history.jsonl.1
 HISTORY_MAX_LIMIT = 10000
 
 UPLOAD_BACKGROUND_RE = re.compile(r"^/uploads/[0-9a-fA-F]+\.(?:jpg|jpeg|png|webp|gif)$")
@@ -173,7 +174,7 @@ class BoardStore:
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError(f"{self.path}: invalid board data") from exc
 
-    def save(self, board: dict[str, Any], *, replace: bool = False) -> dict[str, Any]:
+    def save(self, board: dict[str, Any], *, replace: bool = False, restored: str | None = None) -> dict[str, Any]:
         with self.lock:
             board = self._normalized(board)
             existed = self.path.exists()
@@ -219,7 +220,7 @@ class BoardStore:
                 if replace:
                     self._rotate_history()
                 elif existed:  # a new file's first save is not a creation event; an empty board's is
-                    self._log_moves(previous["cards"], board["cards"])
+                    self._log_moves(previous["cards"], board["cards"], restored)
             self._changed.notify_all()
             return board
 
@@ -227,17 +228,23 @@ class BoardStore:
     def history_path(self) -> Path:
         return self.path.with_name("history.jsonl")
 
-    def _log_moves(self, old: list[dict[str, Any]], new: list[dict[str, Any]]) -> None:
-        """Append (card, from, to, ts) for creations, column moves and deletions. Best effort."""
+    def _log_moves(self, old: list[dict[str, Any]], new: list[dict[str, Any]], restored: str | None = None) -> None:
+        """Append (card, from, to, ts, kind) for creations, restores, column moves and deletions. Best effort."""
         before = {card["id"]: card["column"] for card in old}
         after = {card["id"]: card["column"] for card in new}
         now = int(time.time())
         events = [
-            {"card": cid, "from": before.get(cid), "to": after.get(cid), "ts": now}
+            {
+                "card": cid, "from": before.get(cid), "to": after.get(cid), "ts": now,
+                "kind": "restore" if cid == restored else "create" if cid not in before
+                else "delete" if cid not in after else "move",
+            }
             for cid in before.keys() | after.keys() if before.get(cid) != after.get(cid)
         ]
         if events:
             try:
+                if self.history_path.exists() and self.history_path.stat().st_size > HISTORY_MAX_BYTES:
+                    self._rotate_history()  # keep one previous generation
                 with self.history_path.open("a", encoding="utf-8") as handle:
                     handle.write("".join(json.dumps(event, sort_keys=True) + "\n" for event in events))
             except OSError:
@@ -251,20 +258,38 @@ class BoardStore:
             pass  # no log yet, or best effort
 
     def history(self, since: int = 0, limit: int = HISTORY_DEFAULT_LIMIT) -> list[dict[str, Any]]:
-        """Last `limit` events with ts >= since. Reads outside the board lock; appends are best effort."""
+        """Last `limit` events with ts >= since, read backwards from the end of the log.
+
+        Reads outside the board lock; appends are best effort."""
+        events: list[dict[str, Any]] = []
         try:
-            lines = self.history_path.read_text(encoding="utf-8").splitlines()
+            handle = self.history_path.open("rb")
         except FileNotFoundError:
-            return []
-        events = []
-        for line in lines:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # skip a torn trailing line
-            if isinstance(event, dict) and event.get("ts", 0) >= since:
-                events.append(event)
-        return events[-limit:] if limit else []
+            return events
+        with handle:
+            pos = handle.seek(0, os.SEEK_END)
+            buf = b""
+            while pos > 0 and limit and len(events) < limit:
+                step = min(65536, pos)
+                pos -= step
+                handle.seek(pos)
+                lines = (handle.read(step) + buf).split(b"\n")
+                if pos:
+                    buf = lines.pop(0)  # first line may be cut by the chunk edge
+                for line in reversed(lines):
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue  # skip a torn line
+                    ts = event.get("ts") if isinstance(event, dict) else None
+                    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                        continue
+                    if ts < since:
+                        return events[::-1]
+                    events.append(event)
+                    if len(events) >= limit:
+                        break
+        return events[::-1]
 
     @property
     def revision(self) -> int:
@@ -380,7 +405,7 @@ class BoardStore:
             self._place_card(board, card, card["column"], before_id, int(time.time()),
                              append_if_missing=initialized)
             board["cards"].append(card)
-            self.save(board)
+            self.save(board, restored=card_id)
             return card_id
 
     @staticmethod

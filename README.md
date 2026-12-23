@@ -66,7 +66,9 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
 | `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
-| `GET` | `/api/history` | Log of card creations, column moves and deletions: `[{card, from, to, ts}]`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000) |
+| `GET` | `/api/history` | Log of card creations, restores, column moves and deletions: `[{card, from, to, ts, kind}]` with `kind` one of `create`, `move`, `delete`, `restore`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000). The log rolls over to `history.jsonl.1` at 5 MB |
+| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total days per column, computed from the history log. `python -m app.cli flow` prints it |
+| `POST` | `/api/cards/batch` | Add up to 500 cards with caller-chosen IDs in one save (`If-Match` required); existing IDs are skipped |
 | `GET` | `/api/board/export` | Download board JSON |
 | `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
 | `POST` | `/api/board/import` | Replace the board with a JSON backup using its observed `If-Match` (16 MiB, 1 MiB for demo) |
@@ -144,7 +146,7 @@ Set options in `.env` (Docker) or the environment (local):
 
 For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
 
-Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards, 1 MiB per import request, and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota. The server handles up to 32 concurrent connections, with live sync using up to eight of those slots.
+Demo access is disabled until configured. The public mount and authenticated demo credential share `KANBAN_DATA_ROOT/.demo/board.json` and `KANBAN_UPLOADS/.demo/`. Upgrades initialize a fresh demo. Keep the former username's data private. Demo boards are limited to 200 cards, 1 MiB per import request, and 1 MiB of serialized JSON, including settings. An existing oversized demo board can shrink through edits or deletions. Private boards have no board-size quota. The server handles up to 128 concurrent requests. Live sync uses at most 32 of them (4 for the demo board) and 3 per board. A fourth open tab on one board gets a 503 for live sync and falls back to refreshing every 3 seconds. A request must deliver its request line and headers within 10 seconds in total, so a trickling client cannot hold a slot; a reverse proxy with its own header timeout is still advisable on a public host.
 
 Uploads have a 10-second body deadline, a 10 MB request limit, and a quota of 100 files or 100 MiB per board. Authenticated uploads are stored under `KANBAN_UPLOADS/.users/<username>/`. For upgrades, re-upload older backgrounds or copy only files with known ownership into the appropriate owner directory. With auth disabled, the single board stores its files directly in the configured upload root. Replacing or removing an uploaded background deletes its previous file after the board is saved. At quota, the server reclaims unreferenced files in that board's upload directory. If a pending upload has been reclaimed, select it again.
 
@@ -163,7 +165,7 @@ python -m app.cli export --format md > TODO.md
 python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 ```
 
-Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Each card is saved separately. If a request fails, earlier cards stay saved and the CLI reports how many it added. Importing the same file again creates duplicates.
+Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Cards go to `POST /api/cards/batch` (500 per request) with IDs derived from the file path, title and occurrence, so repeating an import after a failure, or of the same file, adds only the missing cards. Editing a title makes it a new card.
 
 ### Import a Trello board
 
@@ -221,7 +223,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on, with no chart yet. It is skipped on the demo board. A backup replacement rotates it to `history.jsonl.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, with no chart in the UI yet. Lead time starts at the logged creation, so cards that predate the log are excluded; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. A backup replacement rotates it to `history.jsonl.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.

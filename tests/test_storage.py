@@ -181,3 +181,41 @@ def test_rejects_invalid_card_revision_metadata(tmp_path, revision):
     store.path.write_text(json.dumps(board))
     with pytest.raises(RuntimeError, match="invalid board data"):
         store.load()
+
+
+def test_history_reads_backwards_across_chunks_and_honours_since(tmp_path):
+    from app.storage import BoardStore
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    lines = [json.dumps({"card": f"c{i}", "from": None, "to": "todo", "ts": 1000 + i}) for i in range(3000)]
+    store.history_path.write_text("\n".join(lines) + "\n{torn", encoding="utf-8")  # > one 64 KiB chunk
+    assert [e["ts"] for e in store.history(0, 3)] == [3997, 3998, 3999]
+    assert len(store.history(0, 10000)) == 3000
+    assert [e["ts"] for e in store.history(3998, 10000)] == [3998, 3999]
+    assert store.history(0, 0) == []
+
+
+def test_history_log_rolls_over_past_size_cap(tmp_path, monkeypatch):
+    from app import storage
+    store = storage.BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    store.create_card("first", "", "todo")
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    store.create_card("second", "", "todo")
+    assert store.history_path.with_name("history.jsonl.1").exists()
+    assert len(store.history()) == 1
+
+
+def test_flow_stats_lead_cycle_and_restore():
+    from app.flow import DAY, flow_stats
+    ev = lambda card, frm, to, day, kind: {"card": card, "from": frm, "to": to, "ts": day * DAY, "kind": kind}
+    stats = flow_stats([
+        ev("a", None, "todo", 0, "create"), ev("a", "todo", "doing", 1, "move"),
+        ev("a", "doing", None, 2, "delete"), ev("a", None, "doing", 5, "restore"),  # gap not counted
+        ev("a", "doing", "done", 7, "move"),
+        ev("b", None, "todo", 0, "create"),  # unfinished
+    ])
+    assert stats["leadTime"] == {"count": 1, "p50": 7.0, "p85": 7.0}
+    assert stats["cycleTime"]["p85"] == 6.0
+    assert stats["daysInColumn"]["doing"] == 3.0 and stats["daysInColumn"]["todo"] == 1.0
+    assert flow_stats([])["leadTime"] == {"count": 0, "p50": None, "p85": None}

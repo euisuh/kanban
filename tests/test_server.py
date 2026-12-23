@@ -1331,3 +1331,61 @@ def test_trello_merge_maps_lists_and_drops_bad_due(running_board):
     card = next(c for c in board["cards"] if c["id"] == "5f" * 12)
     assert card["column"] == "done" and card["completedAt"] == 1706745600 and "due" not in card
     assert request(port, "POST", path + "&dry-run=1&map=Nope%3Ddone", source)[0] == 400
+
+
+def test_history_marks_restore_and_flow_keeps_original_start(running_board):
+    port = running_board
+    request(port, "GET", "/api/board")
+    _, card = request(port, "POST", "/api/cards", {"title": "Undo me", "column": "todo"})
+    _, board = request(port, "GET", "/api/board")
+    snapshot = next(c for c in board["cards"] if c["id"] == card["id"])
+    assert delete_request(port, f"/api/cards/{card['id']}")[0] in (200, 204)
+    assert request(port, "POST", "/api/cards/restore", {"card": snapshot})[0] == 201
+    _, events = request(port, "GET", "/api/history")
+    assert [e["kind"] for e in events if e["card"] == card["id"]] == ["create", "delete", "restore"]
+
+
+def test_batch_add_is_idempotent_and_requires_if_match(running_board):
+    port = running_board
+    cards = [{"id": "mdaaaa", "title": "One", "column": "backlog"}, {"id": "mdbbbb", "title": "Two", "column": "done"}]
+    assert request(port, "POST", "/api/cards/batch", {"cards": cards})[0] == 428
+    assert request(port, "POST", "/api/cards/batch", {"cards": cards}, if_match=board_etag(port)) == (
+        200, {"added": 2, "skipped": 0})
+    assert request(port, "POST", "/api/cards/batch", {"cards": cards}, if_match=board_etag(port)) == (
+        200, {"added": 0, "skipped": 2})
+    _, board = request(port, "GET", "/api/board")
+    assert [c["title"] for c in board["cards"] if c["id"].startswith("md")] == ["One", "Two"]
+    assert "completedAt" in next(c for c in board["cards"] if c["id"] == "mdbbbb")
+    assert request(port, "POST", "/api/cards/batch", {"cards": cards + cards[:1]}, if_match=board_etag(port))[0] == 400
+    assert request(port, "POST", "/api/cards/batch", {"cards": []}, if_match=board_etag(port))[0] == 400
+
+
+def test_flow_endpoint_reports_lead_and_cycle_time(running_board):
+    port = running_board
+    request(port, "GET", "/api/board")
+    _, card = request(port, "POST", "/api/cards", {"title": "Flow", "column": "todo"})
+    request(port, "PATCH", f"/api/cards/{card['id']}", {"column": "doing"})
+    request(port, "PATCH", f"/api/cards/{card['id']}", {"column": "done"})
+    status, stats = request(port, "GET", "/api/flow")
+    assert status == 200
+    assert stats["leadTime"]["count"] == 1 and stats["cycleTime"]["count"] == 1
+    assert set(stats["daysInColumn"]) == {"backlog", "todo", "doing", "review", "done"}
+
+
+def test_slow_header_trickle_is_cut_off_by_total_deadline(running_board, monkeypatch):
+    import socket
+    monkeypatch.setattr(server_module, "REQUEST_TIMEOUT", 0.4)
+    with closing(socket.create_connection(("127.0.0.1", running_board), timeout=3)) as sock:
+        sock.sendall(b"GET /api/board HTTP/1.1\r\nHost: localhost\r\n")
+        started = time.monotonic()
+        sock.settimeout(0.1)
+        closed = False
+        while time.monotonic() - started < 2.5 and not closed:  # each gap is under the per-read timeout
+            try:
+                sock.sendall(b"X-Slow: 1\r\n")
+                closed = sock.recv(1) == b""
+            except socket.timeout:
+                pass
+            except OSError:
+                closed = True
+        assert closed and time.monotonic() - started < 2.0

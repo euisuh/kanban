@@ -14,11 +14,13 @@ import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, Lock
+import socket
+from threading import BoundedSemaphore, Lock, Timer
 from time import monotonic
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .storage import BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, UPLOAD_BACKGROUND_RE
+from .flow import flow_stats
+from .storage import _validate_card, BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, UPLOAD_BACKGROUND_RE
 from .trello import convert_trello
 
 
@@ -35,6 +37,7 @@ REQUEST_TIMEOUT = 10  # seconds
 MAX_JSON_BYTES = 1024 * 1024  # 1 MiB
 MAX_IMPORT_BYTES = 16 * MAX_JSON_BYTES
 MAX_REQUESTS = 128
+MAX_BATCH_CARDS = 500
 _event_slots = BoundedSemaphore(32)
 _demo_event_slots = BoundedSemaphore(4)
 EVENTS_PER_BOARD = 3
@@ -394,6 +397,9 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 raise ValueError(f"since >= 0 and 1 <= limit <= {HISTORY_MAX_LIMIT} required")
             self._json(HTTPStatus.OK, store.history(since, limit), send_body=send_body)
             return
+        if path == "/api/flow":
+            self._json(HTTPStatus.OK, flow_stats(store.history(0, HISTORY_MAX_LIMIT)), send_body=send_body)
+            return
         if path == "/api/events" and send_body:
             self._events(store, parsed.query)
             return
@@ -486,6 +492,28 @@ class KanbanHandler(BaseHTTPRequestHandler):
             revision = imported.pop("revision")
             imported.pop("cardRevisions")
             self._json(HTTPStatus.OK, imported, etag=f'"{revision}"')
+            return
+
+        if path == "/api/cards/batch":
+            payload = self._payload()
+            cards = payload.get("cards")
+            if not isinstance(cards, list) or not 0 < len(cards) <= MAX_BATCH_CARDS:
+                raise ValueError(f"cards must be a list of 1–{MAX_BATCH_CARDS} cards")
+            if_match = self.headers.get("If-Match")
+            if if_match is None:
+                self._json(HTTPStatus.PRECONDITION_REQUIRED, {"error": "Batch add requires an If-Match revision"})
+                return
+            now = int(time.time())
+            ids = [_validate_card(card) for card in cards]
+            if len(set(ids)) != len(ids):
+                raise ValueError("Duplicate card ID in batch")
+            for card in cards:
+                card.setdefault("createdAt", now)
+                if card["column"] == "done":
+                    card.setdefault("completedAt", now)
+            added, revision = store.merge_cards(cards, if_match=if_match)  # existing IDs are skipped: retries are safe
+            self._json(HTTPStatus.OK, {"added": len(added), "skipped": len(cards) - len(added)},
+                       etag=f'"{revision}"')
             return
 
         if path == "/api/cards/restore":
@@ -811,8 +839,24 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self._response_started = True
         super().send_response(*args, **kwargs)
 
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()  # reads the headers
+        finally:
+            self._header_timer.cancel()
+
+    def _abort_slow_request(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)  # unblocks the reader; the connection then closes
+        except OSError:
+            pass
+
     def handle_one_request(self) -> None:
         self._response_started = False
+        # REQUEST_TIMEOUT resets on every read; this caps request line + headers in total (slowloris).
+        self._header_timer = Timer(REQUEST_TIMEOUT, self._abort_slow_request)
+        self._header_timer.daemon = True
+        self._header_timer.start()
         try:
             super().handle_one_request()
         except Exception as exc:
@@ -821,6 +865,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             self._handle_error(exc)
+        finally:
+            self._header_timer.cancel()
 
     def _handle_error(self, error: Exception) -> None:
         try:
@@ -831,7 +877,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except BoardQuotaError as exc:
             self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)})
-        except (ValueError, TypeError) as exc:
+        except ValueError as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc).strip("'")})
         except Exception as exc:  # e.g. unreadable board file; keep the connection answerable
             print(f"ERROR: {exc!r}")
