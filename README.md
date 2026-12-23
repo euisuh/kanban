@@ -67,7 +67,7 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | `GET` | `/api/board` | Full board: columns, cards, settings |
 | `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
 | `GET` | `/api/history` | Log of card creations, restores, column moves and deletions: `[{card, from, to, ts, kind}]` with `kind` one of `create`, `move`, `delete`, `restore`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000). The log rolls over to `history.jsonl.1` at 5 MB |
-| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total days per column, computed from the history log. `python -m app.cli flow` prints it |
+| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total card-days per column (including time in each card's current column), computed from the whole history log (`history.jsonl.1` and `history.jsonl`). `python -m app.cli flow` prints it |
 | `POST` | `/api/cards/batch` | Add up to 500 cards with caller-chosen IDs in one save (`If-Match` required); existing IDs are skipped |
 | `GET` | `/api/board/export` | Download board JSON |
 | `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
@@ -223,7 +223,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, with no chart in the UI yet. Lead time starts at the logged creation, so cards that predate the log are excluded; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. A backup replacement rotates it to `history.jsonl.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, with no chart in the UI yet. Lead time starts at the logged creation, so cards that predate the log and imported or batch-added cards are excluded; deleting a finished card keeps its times, moving it out of Done reopens it; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. Restoring a backup of the same cards keeps the log; a backup with a different card set rotates it to `history.jsonl.1`, replacing any older `.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import Condition, RLock
-from typing import Any
+from typing import Any, Iterator
 
 
 DEFAULT_COLUMNS = [
@@ -174,7 +174,7 @@ class BoardStore:
             except (AttributeError, TypeError, ValueError, OverflowError) as exc:
                 raise RuntimeError(f"{self.path}: invalid board data") from exc
 
-    def save(self, board: dict[str, Any], *, replace: bool = False, restored: str | None = None) -> dict[str, Any]:
+    def save(self, board: dict[str, Any], *, replace: bool = False, restored: str | None = None, imported: bool = False) -> dict[str, Any]:
         with self.lock:
             board = self._normalized(board)
             existed = self.path.exists()
@@ -217,10 +217,11 @@ class BoardStore:
                     os.unlink(tmp_name)
             self._revision = board["revision"]
             if not self.demo:
-                if replace:
-                    self._rotate_history()
+                same_ids = {c["id"] for c in previous["cards"]} == {c["id"] for c in board["cards"]}
+                if replace and not same_ids:
+                    self._rotate_history()  # a different board: old IDs mean nothing here
                 elif existed:  # a new file's first save is not a creation event; an empty board's is
-                    self._log_moves(previous["cards"], board["cards"], restored)
+                    self._log_moves(previous["cards"], board["cards"], restored, imported)
             self._changed.notify_all()
             return board
 
@@ -228,7 +229,7 @@ class BoardStore:
     def history_path(self) -> Path:
         return self.path.with_name("history.jsonl")
 
-    def _log_moves(self, old: list[dict[str, Any]], new: list[dict[str, Any]], restored: str | None = None) -> None:
+    def _log_moves(self, old: list[dict[str, Any]], new: list[dict[str, Any]], restored: str | None = None, imported: bool = False) -> None:
         """Append (card, from, to, ts, kind) for creations, restores, column moves and deletions. Best effort."""
         before = {card["id"]: card["column"] for card in old}
         after = {card["id"]: card["column"] for card in new}
@@ -236,7 +237,7 @@ class BoardStore:
         events = [
             {
                 "card": cid, "from": before.get(cid), "to": after.get(cid), "ts": now,
-                "kind": "restore" if cid == restored else "create" if cid not in before
+                "kind": "restore" if cid == restored else ("import" if imported else "create") if cid not in before
                 else "delete" if cid not in after else "move",
             }
             for cid in before.keys() | after.keys() if before.get(cid) != after.get(cid)
@@ -256,6 +257,23 @@ class BoardStore:
             os.replace(self.history_path, self.history_path.with_name("history.jsonl.1"))
         except OSError:
             pass  # no log yet, or best effort
+
+    def iter_history(self) -> Iterator[dict[str, Any]]:
+        """Every logged event, oldest first: history.jsonl.1, then history.jsonl. One pass, no list."""
+        for path in (self.history_path.with_name("history.jsonl.1"), self.history_path):
+            try:
+                handle = path.open("r", encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            with handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue  # torn line
+                    ts = event.get("ts") if isinstance(event, dict) else None
+                    if not isinstance(ts, bool) and isinstance(ts, (int, float)) and all(k in event for k in ("card", "from", "to")):
+                        yield event
 
     def history(self, since: int = 0, limit: int = HISTORY_DEFAULT_LIMIT) -> list[dict[str, Any]]:
         """Last `limit` events with ts >= since, read backwards from the end of the log.
@@ -356,7 +374,7 @@ class BoardStore:
                     column = card["column"]
                     board["cards"].append({**card, "sortIndex": next_index[column]})
                     next_index[column] += 1
-                board = self.save(board)
+                board = self.save(board, imported=True)
             return [card["id"] for card in additions], board["revision"]
 
     def create_card(self, title: str, notes: str, column: str, project: str = "", priority: int = 4) -> dict[str, Any]:

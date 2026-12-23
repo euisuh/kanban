@@ -219,3 +219,52 @@ def test_flow_stats_lead_cycle_and_restore():
     assert stats["cycleTime"]["p85"] == 6.0
     assert stats["daysInColumn"]["doing"] == 3.0 and stats["daysInColumn"]["todo"] == 1.0
     assert flow_stats([])["leadTime"] == {"count": 0, "p50": None, "p85": None}
+
+
+def test_flow_stats_delete_keeps_times_and_restore_keeps_completion():
+    from app.flow import DAY, flow_stats
+    ev = lambda frm, to, day, kind: {"card": "a", "from": frm, "to": to, "ts": day * DAY, "kind": kind}
+    base = [ev(None, "todo", 0, "create"), ev("todo", "doing", 1, "move"), ev("doing", "done", 3, "move")]
+    deleted = flow_stats(base + [ev("done", None, 9, "delete")])
+    assert deleted["leadTime"]["count"] == 1 and deleted["cycleTime"]["p50"] == 2.0
+    back = flow_stats(base + [ev("done", None, 9, "delete"), ev(None, "done", 10, "restore")])
+    assert back["leadTime"]["p50"] == 3.0
+    assert flow_stats(base + [ev("done", "doing", 9, "move")])["leadTime"]["count"] == 0
+    assert flow_stats(base + [ev("done", None, 9, "delete"), ev(None, "doing", 10, "restore")])["leadTime"]["count"] == 0
+
+
+def test_flow_stats_counts_time_in_current_column():
+    from app.flow import DAY, flow_stats
+    events = [{"card": "a", "from": None, "to": "doing", "ts": 0, "kind": "create"}]
+    assert flow_stats(events)["daysInColumn"]["doing"] == 0
+    assert flow_stats(events, now=30 * DAY)["daysInColumn"]["doing"] == 30.0
+
+
+def test_merged_done_cards_do_not_get_zero_lead_time(tmp_path):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    cards = [{"id": f"imp{i}", "title": "t", "column": "done", "createdAt": 1600000000, "completedAt": 1650000000}
+             for i in range(3)]
+    store.merge_cards(cards, if_match=f'"{store.revision}"')
+    assert [e["kind"] for e in store.iter_history() if e["card"].startswith("imp")] == ["import"] * 3
+    assert flow_stats(store.iter_history())["leadTime"]["count"] == 0
+
+
+def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monkeypatch):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    card = store.create_card("one", "", "todo")
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    store.create_card("two", "", "todo")  # rotates: `one` creation now lives in history.jsonl.1
+    assert {e["card"] for e in store.iter_history()} >= {card["id"]}
+    monkeypatch.undo()
+    backup = store.load()
+    before = list(store.iter_history())
+    store.import_board(backup, if_match=f'"{store.revision}"')  # same card IDs: log survives
+    assert list(store.iter_history()) == before
+    other = {**backup, "cards": backup["cards"][:1]}
+    store.import_board(other, if_match=f'"{store.revision}"')  # different board: rotated
+    assert store.history_path.with_name("history.jsonl.1").exists()  # old log kept as .1
+    assert store.history() == []

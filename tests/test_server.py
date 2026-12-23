@@ -1315,7 +1315,10 @@ def test_history_limit_since_and_rotation_on_replace(running_board):
     assert request(port, "GET", "/api/history?limit=x")[0] == 400
     _, backup = request(port, "GET", "/api/board/export")
     assert request(port, "POST", "/api/board/import", backup, if_match=board_etag(port))[0] == 200
-    assert request(port, "GET", "/api/history")[1] == []
+    assert len(request(port, "GET", "/api/history")[1]) == 3  # same card IDs: the log is kept
+    other = {**backup, "cards": backup["cards"][:1]}
+    assert request(port, "POST", "/api/board/import", other, if_match=board_etag(port))[0] == 200
+    assert request(port, "GET", "/api/history")[1] == []  # a different board rotates the log
 
 
 def test_trello_merge_maps_lists_and_drops_bad_due(running_board):

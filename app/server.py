@@ -398,7 +398,7 @@ class KanbanHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, store.history(since, limit), send_body=send_body)
             return
         if path == "/api/flow":
-            self._json(HTTPStatus.OK, flow_stats(store.history(0, HISTORY_MAX_LIMIT)), send_body=send_body)
+            self._json(HTTPStatus.OK, flow_stats(store.iter_history(), now=time.time()), send_body=send_body)
             return
         if path == "/api/events" and send_body:
             self._events(store, parsed.query)
