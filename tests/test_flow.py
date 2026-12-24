@@ -8,3 +8,8 @@ def test_stuck_cards_lists_old_open_cards_only():
               {"card": "b", "from": None, "to": "done", "ts": 0}, {"card": "c", "from": None, "to": "todo", "ts": 9 * DAY}]
     assert stuck_cards(cards, events, 10 * DAY) == [{"id": "a", "title": "A", "column": "doing", "days": 8.0}]
     assert [c["id"] for c in stuck_cards(cards, events, 10 * DAY, min_days=1)] == ["a", "c"]
+
+
+def test_stuck_cards_without_events_fall_back_to_created_at():
+    cards = [{"id": "x", "title": "X", "column": "doing", "createdAt": 0}]
+    assert [c["id"] for c in stuck_cards(cards, [], 10 * DAY)] == ["x"]

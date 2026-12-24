@@ -20,7 +20,7 @@ from threading import BoundedSemaphore, Lock, Timer
 from time import monotonic
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .flow import flow_stats
+from .flow import flow_stats, stuck_cards
 from .storage import _validate_card, BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, UPLOAD_BACKGROUND_RE
 from .trello import convert_trello
 
@@ -402,6 +402,16 @@ class KanbanHandler(BaseHTTPRequestHandler):
             if since < 0 or not 0 < limit <= HISTORY_MAX_LIMIT:
                 raise ValueError(f"since >= 0 and 1 <= limit <= {HISTORY_MAX_LIMIT} required")
             self._json(HTTPStatus.OK, store.history(since, limit), send_body=send_body)
+            return
+        if path == "/api/stuck":
+            try:
+                min_days = float(parse_qs(parsed.query).get("min_days", ["3"])[0])
+            except ValueError:
+                raise ValueError("min_days must be a number") from None
+            if not 0 <= min_days < 36500:
+                raise ValueError("min_days must be between 0 and 36500")
+            cards = store.load()["cards"]
+            self._json(HTTPStatus.OK, stuck_cards(cards, store.iter_history(), time.time(), min_days), send_body=send_body)
             return
         if path == "/api/flow":
             self._json(HTTPStatus.OK, flow_stats(store.iter_history(), now=time.time()), send_body=send_body)
@@ -832,8 +842,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.send_header("x-frame-options", "DENY")
         self.send_header("content-security-policy",
                          f"frame-ancestors 'none'; default-src 'self'; img-src {images}; "
-                         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                         "font-src 'self' https://fonts.gstatic.com")
+                         "style-src 'self' 'unsafe-inline' ; "
+                         "font-src 'self'")
 
     def _json(
         self, status: HTTPStatus, body: object | None, send_body: bool = True, attachment: bool = False,

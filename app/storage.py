@@ -24,7 +24,8 @@ DEFAULT_COLUMNS = [
 
 COLUMN_IDS = tuple(column["id"] for column in DEFAULT_COLUMNS)
 HISTORY_DEFAULT_LIMIT = 1000
-HISTORY_MAX_BYTES = 5 * 1024 * 1024  # past this the log moves to history.jsonl.1
+HISTORY_MAX_BYTES = 5 * 1024 * 1024  # past this the log moves to history.jsonl.1 (older ones shift to .2 ... .N)
+HISTORY_GENERATIONS = 4
 HISTORY_MAX_LIMIT = 10000
 
 UPLOAD_BACKGROUND_RE = re.compile(r"^/uploads/[0-9a-fA-F]+\.(?:jpg|jpeg|png|webp|gif)$")
@@ -255,8 +256,12 @@ class BoardStore:
                 pass  # history must never fail a board write
 
     def _rotate_history(self) -> None:
-        """Size cap: keep one previous generation as history.jsonl.1 (still read by iter_history)."""
+        """Size cap: shift .1 -> .2 ... up to HISTORY_GENERATIONS, current log becomes .1 (all read by iter_history)."""
         try:
+            for n in range(HISTORY_GENERATIONS - 1, 0, -1):
+                src = self.history_path.with_name(f"history.jsonl.{n}")
+                if src.exists():
+                    os.replace(src, self.history_path.with_name(f"history.jsonl.{n + 1}"))
             os.replace(self.history_path, self.history_path.with_name("history.jsonl.1"))
         except OSError:
             pass  # no log yet, or best effort
@@ -264,14 +269,16 @@ class BoardStore:
     def _archive_history(self) -> None:
         """A restored disjoint board: park the old log as history.jsonl.replaced.<ns>, never read again."""
         try:
-            self.history_path.with_name("history.jsonl.1").unlink(missing_ok=True)
+            for n in range(1, HISTORY_GENERATIONS + 1):
+                self.history_path.with_name(f"history.jsonl.{n}").unlink(missing_ok=True)
             os.replace(self.history_path, self.history_path.with_name(f"history.jsonl.replaced.{time.time_ns()}"))
         except OSError:
             pass  # no log yet, or best effort
 
     def iter_history(self) -> Iterator[dict[str, Any]]:
-        """Every logged event, oldest first: history.jsonl.1, then history.jsonl. One pass, no list."""
-        for path in (self.history_path.with_name("history.jsonl.1"), self.history_path):
+        """Every logged event, oldest first: history.jsonl.N ... .1, then history.jsonl. One pass, no list."""
+        older = [self.history_path.with_name(f"history.jsonl.{n}") for n in range(HISTORY_GENERATIONS, 0, -1)]
+        for path in (*older, self.history_path):
             try:
                 handle = path.open("r", encoding="utf-8", errors="replace")
             except OSError:

@@ -5,6 +5,11 @@ Releases use [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+- MCP `stuck_cards` now uses `GET /api/stuck`, computed from every history generation; added MCP `search_cards`.
+- History log keeps four generations instead of one.
+- Removed Google Fonts; the UI uses the system font stack and CSP no longer allows external styles or fonts.
+- CI boot smoke test uses a temp data root; Compose step clears a stale `data` dir.
+
 ### Fixed
 
 - Restoring a backup that overlaps the current board no longer logs its done cards as creations (lead time 0). Each replaced history log is kept under a timestamped name.

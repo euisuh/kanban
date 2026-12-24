@@ -1463,7 +1463,7 @@ def test_mcp_server_lists_adds_and_moves_with_conflicts(running_board):
 
     replies = session(msgs)
     assert [r["id"] for r in replies] == [1, 2, 3, 4]  # the notification gets no reply
-    assert {t["name"] for t in replies[1]["result"]["tools"]} == {"list_cards", "add_card", "move_card", "stuck_cards", "flow_stats"}
+    assert {t["name"] for t in replies[1]["result"]["tools"]} == {"list_cards", "add_card", "move_card", "stuck_cards", "search_cards", "flow_stats"}
     stale = json.loads(replies[2]["result"]["content"][0]["text"])["revision"]
     card_id = json.loads(replies[3]["result"]["content"][0]["text"])["id"]
     assert request(running_board, "PATCH", f"/api/cards/{card_id}", {"title": "Human edit"})[0] == 200
@@ -1490,3 +1490,15 @@ def test_mcp_stuck_cards_and_basic_auth(running_board):
                                            "params": {"name": "stuck_cards", "arguments": {"min_days": 0}}}) + "\n",
                          capture_output=True, text=True, check=True, env={**os.environ, "KANBAN_MCP_PASSWORD": "pw"})
     assert json.loads(out.stdout)["result"]["isError"] is False
+
+
+def test_api_stuck_reads_rotated_history(running_board, tmp_path):
+    port = running_board
+    card = request(port, "POST", "/api/cards", {"title": "old", "column": "doing"})[1]
+    log = next(tmp_path.rglob("history.jsonl"))
+    old = {"card": card["id"], "from": None, "to": "doing", "ts": time.time() - 30 * 86400, "kind": "create"}
+    log.with_name("history.jsonl.1").write_text(json.dumps(old) + "\n")
+    log.write_text(json.dumps({"card": "other", "from": None, "to": "todo", "ts": time.time(), "kind": "create"}) + "\n")
+    status, stuck = request(port, "GET", "/api/stuck?min_days=3")
+    assert status == 200 and [c["id"] for c in stuck] == [card["id"]] and stuck[0]["days"] >= 29
+    assert request(port, "GET", "/api/stuck?min_days=x")[0] == 400

@@ -65,7 +65,7 @@ def stuck_cards(cards: list[dict[str, Any]], events: Iterable[dict[str, Any]], n
             since[event["card"]] = max(since.get(event["card"], 0), event["ts"])
     out = []
     for card in cards:
-        ts = since.get(card["id"])  # no logged event (older than the history window): age unknown, skip
-        if card["column"] != "done" and ts is not None and (now - ts) / DAY >= min_days:
+        ts = since.get(card["id"], card.get("createdAt"))  # no logged event (rotated away): at least as old as createdAt
+        if card["column"] != "done" and isinstance(ts, (int, float)) and (now - ts) / DAY >= min_days:
             out.append({"id": card["id"], "title": card["title"], "column": card["column"], "days": round((now - ts) / DAY, 1)})
     return sorted(out, key=lambda c: -c["days"])

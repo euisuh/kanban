@@ -22,7 +22,7 @@ jobs:
       - run: node --test tests/board-flow.test.mjs
       - name: Smoke test — server boots and serves the board
         run: |
-          KANBAN_PORT=8097 KANBAN_DATA=/tmp/board.json python -m app.server &
+          KANBAN_PORT=8097 KANBAN_DATA=/tmp/kanban/board.json KANBAN_DATA_ROOT=/tmp/kanban KANBAN_UPLOADS=/tmp/kanban/.uploads python -m app.server &
           server_pid=$!
           trap 'kill "$server_pid"' EXIT
           for _ in $(seq 1 20); do
@@ -35,7 +35,7 @@ jobs:
         env:
           KANBAN_ENV_FILE: /dev/null
         run: |
-          test ! -e data
+          rm -rf data
           docker build -t kanban-ci .
           export KANBAN_IMAGE=kanban-ci
           trap 'docker compose down' EXIT

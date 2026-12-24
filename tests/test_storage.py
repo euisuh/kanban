@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from app import storage
+from app.flow import flow_stats
 from app.storage import BoardConflict, BoardQuotaError, BoardStore
 
 
@@ -251,6 +252,17 @@ def test_merged_done_cards_do_not_get_zero_lead_time(tmp_path):
     store.merge_cards(cards, if_match=f'"{store.revision}"')
     assert [e["kind"] for e in store.iter_history() if e["card"].startswith("imp")] == ["import"] * 3
     assert flow_stats(store.iter_history())["leadTime"]["count"] == 0
+
+
+def test_history_keeps_several_generations_and_flow_sees_oldest(tmp_path, monkeypatch):
+    store = BoardStore(tmp_path / "board.json")
+    first = store.create_card("first", "", "doing")
+    store.move_card({"id": first["id"], "column": "done"})
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    for i in range(3):
+        store.create_card(f"c{i}", "", "todo")  # each write rotates
+    assert tmp_path.joinpath("history.jsonl.3").exists()  # first card's events are two generations back
+    assert flow_stats(store.iter_history())["cycleTime"]["count"] == 1
 
 
 def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monkeypatch):

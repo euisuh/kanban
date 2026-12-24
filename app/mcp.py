@@ -9,12 +9,10 @@ import argparse
 import json
 import os
 import sys
-import time
 from urllib.error import HTTPError
 from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
 
 from .cli import parse_quick_add
-from .flow import stuck_cards
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -28,6 +26,8 @@ TOOLS = {
                    "revision": {"type": "string"}}, ["id", "column"]),
     "stuck_cards": ("Open cards that have sat in their column for at least `min_days` (default 3), oldest first.",
                     {"min_days": {"type": "number"}}, []),
+    "search_cards": ("Cards whose title, notes or project contain `query` (case-insensitive).",
+                     {"query": {"type": "string"}}, ["query"]),
     "flow_stats": ("Lead time, cycle time and days per column from the move history.", {}, []),
 }
 
@@ -70,9 +70,12 @@ def run_tool(board, name, args):
             out["warning"] = f"No revision given: moved against fresh revision {if_match}, so no conflict protection. Pass `revision` from list_cards."
         return out
     if name == "stuck_cards":
-        events = board.call("GET", "/api/history?limit=10000")[0]
+        return board.call("GET", f"/api/stuck?min_days={float(args.get('min_days', 3))}")[0]  # server reads every history generation
+    if name == "search_cards":
+        query = args["query"].lower()
         cards = board.call("GET", "/api/board")[0]["cards"]
-        return stuck_cards(cards, events, time.time(), float(args.get("min_days", 3)))
+        return [{k: c.get(k) for k in ("id", "title", "column", "project")} for c in cards
+                if query in f"{c['title']} {c.get('notes', '')} {c.get('project', '')}".lower()]
     if name == "flow_stats":
         return board.call("GET", "/api/flow")[0]
     raise KeyError(name)
