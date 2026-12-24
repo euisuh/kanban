@@ -66,8 +66,8 @@ Browser ──HTTP──► app/server.py ──► app/storage.py ──► dat
 | --- | --- | --- |
 | `GET` | `/api/board` | Full board: columns, cards, settings |
 | `GET` | `/api/events` | Server-sent board revision notifications (3 streams per board) |
-| `GET` | `/api/history` | Log of card creations, restores, column moves and deletions: `[{card, from, to, ts, kind}]` with `kind` one of `create`, `move`, `delete`, `restore`. Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000). The log rolls over to `history.jsonl.1` at 5 MB |
-| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total card-days per column (including time in each card's current column), computed from the whole history log (`history.jsonl.1` and `history.jsonl`). `python -m app.cli flow` prints it |
+| `GET` | `/api/history` | Log of card creations, restores, column moves and deletions: `[{card, from, to, ts, kind}]` with `kind` one of `create`, `move`, `delete`, `restore`, `import` (Trello merges and batch adds). Defaults to the last 1000 events; `?since=<ts>&limit=N` (max 10000). Reads only the current `history.jsonl`: the log rolls over to `history.jsonl.1` at 5 MB or when a backup with a different card set replaces the board, and `.1` is read only by `/api/flow` |
+| `GET` | `/api/flow` | Lead time and cycle time (count, p50, p85 in days) and total card-days per column (including time in each card's current column), computed from the whole history log (`history.jsonl.1` and `history.jsonl`), plus `cycleSamples` (`[{ts, days}]`, one per finished card) that the UI plots. `python -m app.cli flow` prints it |
 | `POST` | `/api/cards/batch` | Add up to 500 cards with caller-chosen IDs in one save (`If-Match` required); existing IDs are skipped |
 | `GET` | `/api/board/export` | Download board JSON |
 | `POST` | `/api/board/import?mode=merge` | Add new cards from a Trello export after preview |
@@ -93,6 +93,7 @@ Errors are JSON `{"error": "..."}`: `400` for invalid input, `403` for a cross-o
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' localhost:8080/api/cards -d '{"title":"Fix login bug","project":"Auth","priority":1,"column":"todo"}'
+# add -H 'If-Match: "<ETag from GET /api/board>"' to fail with 409 instead of overwriting a newer edit
 curl -X PATCH -H 'Content-Type: application/json' localhost:8080/api/cards/CARD_ID -d '{"column":"doing"}'
 ```
 
@@ -142,7 +143,7 @@ Set options in `.env` (Docker) or the environment (local):
 | `KANBAN_BASE_PATH` | — | Serve the board under a sub-path (e.g. `/kanban`) behind a reverse proxy. |
 | `KANBAN_DEMO_RESET_MINUTES` | `0` | Restore the demo board and delete its uploads this often (checked on request). `0` disables. |
 | `KANBAN_DEMO_BASE_PATH` | — | Sub-path that exposes the demo board publicly. Requires an explicit demo credential and a different path from the private mount. |
-| `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. |
+| `KANBAN_ORIGIN` | `http://<Host>` | Browser origin for writes. Set to the external origin for HTTPS proxies, including any non-default port and omitting the trailing slash. The server answers `421` to any request whose `Host` is not loopback, `KANBAN_HOST` or this origin's host (DNS-rebinding guard). |
 
 For example, set `KANBAN_ORIGIN=https://board.example` behind the sample TLS proxy. Forward mounted paths intact. A mount URL such as `/kanban/demo` redirects to `/kanban/demo/`.
 
@@ -213,7 +214,7 @@ A sample TLS reverse proxy config is at [`nginx/kanban.conf.example`](nginx/kanb
 
 ## Workflow insights
 
-Open **Workflow insights** above the board. It counts cards in To Do, In Progress, and In Review, including cards hidden by filters. The busiest stage shows where cards are accumulating. Once at least three current Done cards have a recorded completion within 28 days, the board estimates how long the active work would take to clear. The estimate assumes no new work and similar throughput. Reopening or deleting a card removes it from the count. Completion dates start recording after upgrade, so existing Done cards enter the calculation when completed again. The browser computes these figures from the board data it already has.
+Open **Workflow insights** above the board. It counts cards in To Do, In Progress, and In Review, including cards hidden by filters. The busiest stage shows where cards are accumulating. Once at least three current Done cards have a recorded completion within 28 days, the board estimates how long the active work would take to clear. The estimate assumes no new work and similar throughput. Reopening or deleting a card removes it from the count. Completion dates start recording after upgrade, so existing Done cards enter the calculation when completed again. The browser computes these figures from the board data it already has. Opening the panel also fetches `/api/flow` and plots each finished card as a dot (completion date against cycle time) with p50 and p85 lines; it stays hidden until two cards have finished.
 
 The Monte Carlo forecast samples daily completion counts from those 28 days, including days with zero completions. It shows the earliest deadline that at least 85% of 500 simulations meet, up to 90 days. The historical backtest repeats the simulation at weekly checkpoints over the past eight weeks. It estimates each checkpoint's workload using the creation and completion dates of cards currently active or completed with a recorded date, then measures later completions against that workload. The approximation uses creation as the start of work and cannot reconstruct time spent in Backlog, deleted cards, or earlier completions of reopened cards. A checkpoint needs three prior completions and a deadline that has already elapsed. All calculations stay in the browser, with no additional requests or stored forecast history.
 
@@ -223,7 +224,7 @@ These are deliberate trade-offs for a single-file, no-database board — worth k
 
 - **HTTP Basic Auth only.** No sessions, no password reset, no OAuth. Passwords come from environment variables. Run it behind TLS.
 - **JSON file, not a database.** The whole file is rewritten on every change. Writes are serialised within one server process only; do not point two processes at the same data directory.
-- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, with no chart in the UI yet. Lead time starts at the logged creation, so cards that predate the log and imported or batch-added cards are excluded; deleting a finished card keeps its times, moving it out of Done reopens it; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. Restoring a backup of the same cards keeps the log; a backup with a different card set rotates it to `history.jsonl.1`, replacing any older `.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
+- **Stage history is a raw event log.** `history.jsonl` sits next to `board.json` and records moves from now on; `/api/flow` and `python -m app.cli flow` summarize it, the UI plots a cycle-time scatter with p50/p85 lines under Workflow insights. Lead time starts at the logged creation, so cards that predate the log and imported or batch-added cards are excluded; deleting a finished card keeps its times, moving it out of Done reopens it; cycle time starts at the first move into In Progress. Time between a delete and its restore counts toward no column. It is skipped on the demo board. Restoring a backup of the same cards keeps the log; a backup with a different card set rotates it to `history.jsonl.1`, replacing any older `.1`. There are no comments, attachments, or assignees.** Imported due dates are read-only.
 - **Fixed columns.** The five columns (Backlog / To Do / In Progress / In Review / Done) are defined in code and are not editable from the UI.
 - **Backups are your job.** Deleting `data/` deletes the board.
 - **`http.server` is not a hardened production server.** It is fine on a private network or behind nginx; do not expose it directly to the internet.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 import json
 import math
 import mimetypes
@@ -161,13 +162,19 @@ _store_cache_lock = Lock()
 
 
 def _parse_credentials() -> dict[str, str] | None:
+    return _parse_credentials_cached(
+        os.environ.get("KANBAN_CREDENTIALS", ""), os.environ.get("KANBAN_CREDENTIAL", "")
+    )
+
+
+@lru_cache(maxsize=8)  # keyed on the raw env values: parsed and warned about once, not per request
+def _parse_credentials_cached(raw: str, single: str) -> dict[str, str] | None:
     """Return {username: password} dict, or None if no credential env vars set.
 
     Returns None  → no-auth mode (open access).
     Returns {}    → credentials configured but all malformed → fail closed.
     Returns {...} → valid credentials.
     """
-    raw = os.environ.get("KANBAN_CREDENTIALS", "")
     if raw:
         result: dict[str, str] = {}
         for entry in raw.split(","):
@@ -189,7 +196,6 @@ def _parse_credentials() -> dict[str, str] | None:
             result[username] = password
         return result  # may be empty dict → fail closed
     # backward compat: single credential
-    single = os.environ.get("KANBAN_CREDENTIAL", "")
     if single:
         if ":" not in single:
             print("WARNING: malformed KANBAN_CREDENTIAL (no colon) — auth disabled, fail closed")
@@ -710,6 +716,22 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return None
 
+    def _host_allowed(self) -> bool:
+        """Reject a Host header that is not ours, so a DNS-rebound page cannot talk to the board.
+
+        Loopback names and KANBAN_HOST always pass (health checks, local proxies); KANBAN_ORIGIN adds
+        its host. A request with no Host (HTTP/1.0) cannot come from a browser."""
+        hosts = self.headers.get_all("host", [])
+        if not hosts:
+            return True
+        try:
+            host = urlparse(f"//{hosts[0]}").hostname if len(hosts) == 1 else None
+        except ValueError:
+            host = None
+        allowed = {"localhost", "127.0.0.1", "::1", os.environ.get("KANBAN_HOST", "127.0.0.1").lower()}
+        allowed.add((urlparse(os.environ.get("KANBAN_ORIGIN", "")).hostname or "").lower())
+        return host is not None and host.lower() in allowed
+
     def _check_origin(self) -> bool:
         origins = self.headers.get_all("origin", [])
         expected = os.environ.get("KANBAN_ORIGIN") or f"http://{self.headers.get('host', '')}"
@@ -840,10 +862,16 @@ class KanbanHandler(BaseHTTPRequestHandler):
         super().send_response(*args, **kwargs)
 
     def parse_request(self) -> bool:
+        ok = False
         try:
-            return super().parse_request()  # reads the headers
+            ok = super().parse_request()  # reads the headers
         finally:
             self._header_timer.cancel()
+        if ok and not self._host_allowed():
+            self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "Host not allowed; set KANBAN_ORIGIN"})
+            self.close_connection = True
+            return False
+        return ok
 
     def _abort_slow_request(self) -> None:
         try:

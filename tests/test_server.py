@@ -495,7 +495,7 @@ def test_oversized_json_body_rejected(tmp_path: Path) -> None:
 
         with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
             sock.sendall(
-                b"POST /api/cards HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                b"POST /api/cards HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 2097152\r\n\r\n"
             )
             with http.client.HTTPResponse(sock) as reply:
@@ -1392,3 +1392,27 @@ def test_slow_header_trickle_is_cut_off_by_total_deadline(running_board, monkeyp
             except OSError:
                 closed = True
         assert closed and time.monotonic() - started < 2.0
+
+
+def test_foreign_host_header_is_rejected_even_with_matching_origin(running_board):
+    port = running_board
+    headers = {"Host": "evil.test:8080", "Origin": "http://evil.test:8080", "Content-Type": "application/json"}
+    assert raw_request(port, "GET", "/api/board", headers)[0] == 421
+    assert raw_request(port, "POST", "/api/cards", headers, '{"title":"x"}')[0] == 421
+    assert raw_request(port, "GET", "/api/board", {"Host": f"localhost:{port}"})[0] == 200
+    assert raw_request(port, "GET", "/api/board", {"Host": f"[::1]:{port}"})[0] == 200
+
+
+def test_configured_origin_sets_the_allowed_host(running_board, monkeypatch):
+    port = running_board
+    monkeypatch.setenv("KANBAN_ORIGIN", "https://board.example")
+    assert raw_request(port, "GET", "/api/board", {"Host": "board.example"})[0] == 200
+    assert raw_request(port, "GET", "/api/board", {"Host": "evil.test"})[0] == 421
+
+
+def test_malformed_credentials_warn_once(monkeypatch, capsys):
+    from app import server
+    monkeypatch.setenv("KANBAN_CREDENTIALS", "nocolon,alice:pw")
+    for _ in range(3):
+        assert server._parse_credentials() == {"alice": "pw"}
+    assert capsys.readouterr().out.count("WARNING") == 1

@@ -219,6 +219,8 @@ def test_flow_stats_lead_cycle_and_restore():
     assert stats["cycleTime"]["p85"] == 6.0
     assert stats["daysInColumn"]["doing"] == 3.0 and stats["daysInColumn"]["todo"] == 1.0
     assert flow_stats([])["leadTime"] == {"count": 0, "p50": None, "p85": None}
+    assert stats["cycleSamples"] == [{"ts": 7 * DAY, "days": 6.0}]
+    assert flow_stats([])["cycleSamples"] == []
 
 
 def test_flow_stats_delete_keeps_times_and_restore_keeps_completion():
@@ -268,3 +270,4 @@ def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monke
     store.import_board(other, if_match=f'"{store.revision}"')  # different board: rotated
     assert store.history_path.with_name("history.jsonl.1").exists()  # old log kept as .1
     assert store.history() == []
+

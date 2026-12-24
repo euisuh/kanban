@@ -252,6 +252,49 @@ function renderForecast() {
 
 flowDetails.addEventListener("toggle", renderForecast);
 
+// Cycle-time scatter (one dot per finished card, p50/p85 lines) from /api/flow, drawn as plain SVG.
+const cycleChartEl = document.getElementById("cycle-chart");
+
+function drawCycleChart(flow) {
+  const dots = flow.cycleSamples || [];
+  cycleChartEl.hidden = dots.length < 2;
+  if (cycleChartEl.hidden) return;
+  const ns = "http://www.w3.org/2000/svg", W = 480, H = 160, pad = 28;
+  const t0 = dots[0].ts, span = Math.max(1, dots[dots.length - 1].ts - t0);
+  const top = Math.max(flow.cycleTime.p85 || 0, ...dots.map((d) => d.days), 0.1);
+  const x = (ts) => pad + ((ts - t0) / span) * (W - pad - 8);
+  const y = (days) => H - pad - (days / top) * (H - pad - 8);
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `Cycle time per finished card: median ${flow.cycleTime.p50} days, 85th percentile ${flow.cycleTime.p85} days`);
+  const add = (tag, attrs, text) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text) el.textContent = text;
+    svg.append(el);
+  };
+  add("line", { x1: pad, y1: H - pad, x2: W - 8, y2: H - pad, stroke: "currentColor", opacity: 0.3 });
+  for (const [label, days] of [["p50", flow.cycleTime.p50], ["p85", flow.cycleTime.p85]]) {
+    add("line", { x1: pad, y1: y(days), x2: W - 8, y2: y(days), stroke: "currentColor", "stroke-dasharray": "4 3", opacity: 0.6 });
+    add("text", { x: W - 8, y: y(days) - 3, "text-anchor": "end", "font-size": 10, fill: "currentColor" }, `${label} ${days}d`);
+  }
+  for (const d of dots) add("circle", { cx: x(d.ts), cy: y(d.days), r: 3, fill: "currentColor", opacity: 0.8 });
+  add("text", { x: 2, y: 12, "font-size": 10, fill: "currentColor" }, `${top.toFixed(1)}d`);
+  const cap = document.createElement("figcaption");
+  cap.textContent = "Cycle time per finished card, by completion date";
+  cycleChartEl.replaceChildren(svg, cap);
+}
+
+flowDetails.addEventListener("toggle", async () => {
+  if (!flowDetails.open) return;
+  try {
+    drawCycleChart(await api("/api/flow"));
+  } catch {
+    cycleChartEl.hidden = true;
+  }
+});
+
 function render() {
   renderProjFilterChips();
   renderPriFilterChips();
