@@ -18,8 +18,8 @@ MAX_BATCH = 500  # matches the server's per-request limit
 
 def parse_quick_add(raw):
     text, _, notes = raw.partition("|")
-    projects = re.findall(r"@(\S+)", text)
-    text = re.sub(r"@(\S+)", "", text)
+    projects = re.findall(r"(?<!\S)@(\S+)", text)  # not inside bob@example.com
+    text = re.sub(r"(?<!\S)@(\S+)", "", text)
     priorities = re.findall(r"\bp([1-4])\b", text, re.IGNORECASE)
     text = re.sub(r"\bp[1-4]\b", "", text, flags=re.IGNORECASE)
     return {

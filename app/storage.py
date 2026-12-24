@@ -224,7 +224,7 @@ class BoardStore:
                     self._archive_history()
                     self._log_moves([], board["cards"], imported=True)
                 elif existed:  # a new file's first save is not a creation event; an empty board's is
-                    self._log_moves(previous["cards"], board["cards"], restored, imported)
+                    self._log_moves(previous["cards"], board["cards"], restored, imported or replace)  # a restore is an import, never a creation
             self._changed.notify_all()
             return board
 
@@ -262,10 +262,10 @@ class BoardStore:
             pass  # no log yet, or best effort
 
     def _archive_history(self) -> None:
-        """A restored disjoint board: park the old logs as history.jsonl.replaced, never read again."""
+        """A restored disjoint board: park the old log as history.jsonl.replaced.<ns>, never read again."""
         try:
             self.history_path.with_name("history.jsonl.1").unlink(missing_ok=True)
-            os.replace(self.history_path, self.history_path.with_name("history.jsonl.replaced"))
+            os.replace(self.history_path, self.history_path.with_name(f"history.jsonl.replaced.{time.time_ns()}"))
         except OSError:
             pass  # no log yet, or best effort
 

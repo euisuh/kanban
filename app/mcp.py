@@ -9,10 +9,14 @@ import argparse
 import json
 import os
 import sys
+import time
 from urllib.error import HTTPError
 from urllib.request import HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm, Request, build_opener
 
 from .cli import parse_quick_add
+from .flow import stuck_cards
+
+PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 TOOLS = {
     "list_cards": ("List cards (optionally one column) with the board revision.",
@@ -22,6 +26,8 @@ TOOLS = {
     "move_card": ("Move a card. Pass `revision` from list_cards so a concurrent human edit returns a conflict.",
                   {"id": {"type": "string"}, "column": {"type": "string"}, "beforeId": {"type": "string"},
                    "revision": {"type": "string"}}, ["id", "column"]),
+    "stuck_cards": ("Open cards that have sat in their column for at least `min_days` (default 3), oldest first.",
+                    {"min_days": {"type": "number"}}, []),
     "flow_stats": ("Lead time, cycle time and days per column from the move history.", {}, []),
 }
 
@@ -55,8 +61,18 @@ def run_tool(board, name, args):
         return board.call("POST", "/api/cards", card)[0]
     if name == "move_card":
         move = {k: args[k] for k in ("id", "column", "beforeId") if k in args}
-        if_match = args.get("revision") or board.call("GET", "/api/board")[1]
-        return {"moved": board.call("PATCH", "/api/board/move", move, if_match)[0]}
+        if_match = args.get("revision")
+        fetched = not if_match
+        if fetched:
+            if_match = board.call("GET", "/api/board")[1]
+        out = {"moved": board.call("PATCH", "/api/board/move", move, if_match)[0]}
+        if fetched:
+            out["warning"] = f"No revision given: moved against fresh revision {if_match}, so no conflict protection. Pass `revision` from list_cards."
+        return out
+    if name == "stuck_cards":
+        events = board.call("GET", "/api/history?limit=10000")[0]
+        cards = board.call("GET", "/api/board")[0]["cards"]
+        return stuck_cards(cards, events, time.time(), float(args.get("min_days", 3)))
     if name == "flow_stats":
         return board.call("GET", "/api/flow")[0]
     raise KeyError(name)
@@ -69,7 +85,8 @@ def handle(board, msg):
         return None
     try:
         if method == "initialize":
-            result = {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-03-26"),
+            asked = (msg.get("params") or {}).get("protocolVersion")
+            result = {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
                       "capabilities": {"tools": {}}, "serverInfo": {"name": "kanban", "version": "0.1.0"}}
         elif method == "ping":
             result = {}
@@ -77,7 +94,9 @@ def handle(board, msg):
             result = {"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r}}
                                 for n, (d, p, r) in TOOLS.items()]}
         elif method == "tools/call":
-            params = msg.get("params", {})
+            params = msg.get("params")
+            if not isinstance(params, dict):
+                return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "Invalid params"}}
             if params.get("name") not in TOOLS:
                 return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32602, "message": "Unknown tool"}}
             try:

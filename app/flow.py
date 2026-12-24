@@ -55,3 +55,17 @@ def flow_stats(events: Iterable[dict[str, Any]], now: float | None = None) -> di
         "leadTime": summary("lead"), "cycleTime": summary("cycle"),
         "daysInColumn": {col: round(sec / DAY, 1) for col, sec in in_column.items()},
     }
+
+
+def stuck_cards(cards: list[dict[str, Any]], events: Iterable[dict[str, Any]], now: float, min_days: float = 3) -> list[dict[str, Any]]:
+    """Cards not in done whose last logged column change is at least `min_days` old, oldest first."""
+    since: dict[str, float] = {}
+    for event in events:
+        if event.get("to") is not None:
+            since[event["card"]] = max(since.get(event["card"], 0), event["ts"])
+    out = []
+    for card in cards:
+        ts = since.get(card["id"])  # no logged event (older than the history window): age unknown, skip
+        if card["column"] != "done" and ts is not None and (now - ts) / DAY >= min_days:
+            out.append({"id": card["id"], "title": card["title"], "column": card["column"], "days": round((now - ts) / DAY, 1)})
+    return sorted(out, key=lambda c: -c["days"])

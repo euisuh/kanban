@@ -1,4 +1,4 @@
-import { deliveryForecast, flowSummary, mountedPath, mulberry32 } from "./board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath, mulberry32, parseQuickAdd } from "./board-flow.mjs";
 
 /* ============================================================
    Kanban — Triage design system, vanilla JS
@@ -99,27 +99,6 @@ let priFilter  = new Set();
 // background panel draft state
 let bgRevision = 0;
 let bgDraft = { mode: "none", value: "", scrim: 30, uploadDataUrl: "" };
-
-// ── Quick-add parser ──────────────────────────────────────────
-
-function parseQuickAdd(raw) {
-  let text = raw;
-  let notes = "";
-  let project = "";
-  let priority = 3;
-
-  const pipeIdx = text.indexOf("|");
-  if (pipeIdx !== -1) {
-    notes = text.slice(pipeIdx + 1).trim();
-    text  = text.slice(0, pipeIdx).trim();
-  }
-
-  text = text.replace(/@(\S+)/g, (_, w) => { project = w.trim(); return ""; }).trim();
-  text = text.replace(/\bp([1-4])\b/gi, (_, n) => { priority = parseInt(n, 10); return ""; }).trim();
-  text = text.replace(/\s{2,}/g, " ").trim();
-
-  return { title: text, notes, project, priority };
-}
 
 // ── Filtering / sorting ───────────────────────────────────────
 

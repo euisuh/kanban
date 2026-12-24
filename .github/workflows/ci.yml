@@ -15,6 +15,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pytest==8.4.2 playwright==1.60.0
+      - run: pipx run ruff==0.8.4 check app tests
       - run: python -m pytest -q
       - run: playwright install --with-deps chromium
       - run: python -m pytest -q tests/browser_smoke.py

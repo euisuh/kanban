@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deliveryForecast, flowSummary, mountedPath, mulberry32 } from "../app/static/board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath, mulberry32, parseQuickAdd } from "../app/static/board-flow.mjs";
 
 test("API and uploads resolve under the mounted board", () => {
   for (const prefix of ["", "/kanban", "/kanban/demo"]) {
@@ -98,4 +98,10 @@ test("seeded forecast is stable for one board revision", () => {
   const run = (rng) => Array.from({ length: 5 }, rng);
   assert.deepEqual(run(first), run(second));
   assert.notDeepEqual(run(mulberry32(1)), run(mulberry32(2)));
+});
+
+test("quick-add parser matches the shared cases", async () => {
+  const { readFileSync } = await import("node:fs");
+  const cases = JSON.parse(readFileSync(new URL("./quick_add_cases.json", import.meta.url), "utf8"));
+  for (const { raw, ...want } of cases) assert.deepEqual(parseQuickAdd(raw), want, raw);
 });

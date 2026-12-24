@@ -180,7 +180,7 @@ def _parse_credentials_cached(raw: str, single: str) -> dict[str, str] | None:
         for entry in raw.split(","):
             entry = entry.strip()
             if ":" not in entry:
-                print(f"WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
+                print("WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
                 continue
             username, password = entry.split(":", 1)
             if not password:
@@ -204,7 +204,7 @@ def _parse_credentials_cached(raw: str, single: str) -> dict[str, str] | None:
         if not password.strip():
             raise ValueError("KANBAN_CREDENTIAL password must be nonempty")
         if not username or not _USERNAME_RE.match(username):
-            print(f"WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
+            print("WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
             return {}
         return {username: password}
     return None  # no credential vars set → no-auth mode

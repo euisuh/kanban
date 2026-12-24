@@ -254,7 +254,6 @@ def test_merged_done_cards_do_not_get_zero_lead_time(tmp_path):
 
 
 def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monkeypatch):
-    from app.flow import flow_stats
     store = BoardStore(tmp_path / "board.json")
     store.create_card("seed", "", "todo")
     card = store.create_card("one", "", "todo")
@@ -281,9 +280,28 @@ def test_import_of_disjoint_board_resets_flow_stats(tmp_path):
     backup = store.load()
     fresh = {**backup, "cards": [{"id": "fresh", "title": "new", "column": "todo"}]}
     store.import_board(fresh, if_match=f'"{store.revision}"')
-    assert store.history_path.with_name("history.jsonl.replaced").exists()
+    assert list(tmp_path.glob("history.jsonl.replaced.*"))
     events = list(store.iter_history())
     assert {e["card"] for e in events} == {"fresh"} and events[0]["kind"] == "import"
     stats = flow_stats(events, now=events[0]["ts"] + 10 * DAY)
     assert stats["cycleTime"]["count"] == 0 and stats["daysInColumn"]["todo"] == 10.0
     assert stats["daysInColumn"]["done"] == 0.0
+
+
+def test_overlapping_restore_excludes_done_cards_from_lead_time(tmp_path):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    backup = store.load()  # keeps the welcome card, so IDs overlap
+    backup["cards"].append({"id": "old1", "title": "old", "column": "done"})
+    store.import_board(backup, if_match=f'"{store.revision}"')
+    events = list(store.iter_history())
+    assert [e["kind"] for e in events if e["card"] == "old1"] == ["import"]
+    assert flow_stats(events)["leadTime"]["count"] == 0
+
+
+def test_second_disjoint_restore_keeps_first_archive(tmp_path):
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    for name in ("a", "b"):
+        store.import_board({**store.load(), "cards": [{"id": name, "title": name, "column": "todo"}]}, if_match=f'"{store.revision}"')
+    assert len(list(tmp_path.glob("history.jsonl.replaced.*"))) == 2

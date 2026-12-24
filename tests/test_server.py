@@ -318,7 +318,6 @@ def test_upload_valid_image(tmp_path: Path) -> None:
     server, thread, port = _start(tmp_path)
     try:
         png_bytes = _png_bytes()
-        boundary = b"testboundary"
         body = (
             b"--testboundary\r\n"
             b'Content-Disposition: form-data; name="file"; filename="test.png"\r\n'
@@ -1464,7 +1463,7 @@ def test_mcp_server_lists_adds_and_moves_with_conflicts(running_board):
 
     replies = session(msgs)
     assert [r["id"] for r in replies] == [1, 2, 3, 4]  # the notification gets no reply
-    assert {t["name"] for t in replies[1]["result"]["tools"]} == {"list_cards", "add_card", "move_card", "flow_stats"}
+    assert {t["name"] for t in replies[1]["result"]["tools"]} == {"list_cards", "add_card", "move_card", "stuck_cards", "flow_stats"}
     stale = json.loads(replies[2]["result"]["content"][0]["text"])["revision"]
     card_id = json.loads(replies[3]["result"]["content"][0]["text"])["id"]
     assert request(running_board, "PATCH", f"/api/cards/{card_id}", {"title": "Human edit"})[0] == 200
@@ -1473,5 +1472,21 @@ def test_mcp_server_lists_adds_and_moves_with_conflicts(running_board):
                                       call(6, {"id": card_id, "column": "doing"})])
     assert stale_move["result"]["isError"] and "HTTP 409" in stale_move["result"]["content"][0]["text"]
     assert not fresh_move["result"]["isError"]
+    assert "no conflict protection" in json.loads(fresh_move["result"]["content"][0]["text"])["warning"]
     _, board = request(running_board, "GET", "/api/board")
     assert next(c for c in board["cards"] if c["id"] == card_id)["column"] == "doing"
+
+
+def test_mcp_negotiates_protocol_and_rejects_bad_params():
+    from app.mcp import PROTOCOLS, handle
+    init = lambda v: handle(None, {"id": 1, "method": "initialize", "params": {"protocolVersion": v}})["result"]["protocolVersion"]
+    assert init("2024-11-05") == "2024-11-05" and init("1999-01-01") == PROTOCOLS[0]
+    assert handle(None, {"id": 2, "method": "tools/call", "params": "x"})["error"]["code"] == -32602
+
+
+def test_mcp_stuck_cards_and_basic_auth(running_board):
+    out = subprocess.run([sys.executable, "-m", "app.mcp", "--url", f"http://127.0.0.1:{running_board}", "--user", "u"],
+                         input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                           "params": {"name": "stuck_cards", "arguments": {"min_days": 0}}}) + "\n",
+                         capture_output=True, text=True, check=True, env={**os.environ, "KANBAN_MCP_PASSWORD": "pw"})
+    assert json.loads(out.stdout)["result"]["isError"] is False
