@@ -15,13 +15,14 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pytest==8.4.2 playwright==1.60.0
+      - run: pipx run ruff==0.8.4 check app tests
       - run: python -m pytest -q
       - run: playwright install --with-deps chromium
       - run: python -m pytest -q tests/browser_smoke.py
       - run: node --test tests/board-flow.test.mjs
       - name: Smoke test — server boots and serves the board
         run: |
-          KANBAN_PORT=8097 KANBAN_DATA=/tmp/board.json python -m app.server &
+          KANBAN_PORT=8097 KANBAN_DATA=/tmp/kanban/board.json KANBAN_DATA_ROOT=/tmp/kanban KANBAN_UPLOADS=/tmp/kanban/.uploads python -m app.server &
           server_pid=$!
           trap 'kill "$server_pid"' EXIT
           for _ in $(seq 1 20); do
@@ -34,7 +35,7 @@ jobs:
         env:
           KANBAN_ENV_FILE: /dev/null
         run: |
-          test ! -e data
+          rm -rf data
           docker build -t kanban-ci .
           export KANBAN_IMAGE=kanban-ci
           trap 'docker compose down' EXIT

@@ -1,0 +1,37 @@
+[
+  {
+    "raw": "Fix login bug @Auth p1 | happens on Safari",
+    "title": "Fix login bug",
+    "notes": "happens on Safari",
+    "project": "Auth",
+    "priority": 1
+  },
+  {
+    "raw": "email bob@example.com",
+    "title": "email bob@example.com",
+    "notes": "",
+    "project": "",
+    "priority": 3
+  },
+  {
+    "raw": "@Ops deploy p2",
+    "title": "deploy",
+    "notes": "",
+    "project": "Ops",
+    "priority": 2
+  },
+  {
+    "raw": "a @one b @two",
+    "title": "a b",
+    "notes": "",
+    "project": "two",
+    "priority": 3
+  },
+  {
+    "raw": "plain title",
+    "title": "plain title",
+    "notes": "",
+    "project": "",
+    "priority": 3
+  }
+]

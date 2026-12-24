@@ -25,6 +25,17 @@ function deliveryDays(throughput, active, random) {
   return outcomes[Math.ceil(TRIALS * 0.85) - 1];
 }
 
+// Small seeded PRNG so the forecast only changes when the board does.
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), a | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 export function deliveryForecast(board, now = Date.now() / 1000, random = Math.random) {
   const active = board.cards.filter(({ column }) => ACTIVE_STAGES.includes(column)).length;
   if (!active) return "";
@@ -83,4 +94,24 @@ export function flowSummary(board, now = Date.now() / 1000) {
   const workload = ` Most active cards in ${crowded.join(", ")} (${busiest}${crowded.length > 1 ? " each" : ""}).`;
   const forecast = completed < 3 ? " At least 3 recorded completions are needed for an estimate." : "";
   return baseline + workload + forecast;
+}
+
+// Quick-add parser; tests/quick_add_cases.json is shared with the Python parser in app/cli.py.
+export function parseQuickAdd(raw) {
+  let text = raw;
+  let notes = "";
+  let project = "";
+  let priority = 3;
+
+  const pipeIdx = text.indexOf("|");
+  if (pipeIdx !== -1) {
+    notes = text.slice(pipeIdx + 1).trim();
+    text  = text.slice(0, pipeIdx).trim();
+  }
+
+  text = text.replace(/(?<!\S)@(\S+)/g, (_, w) => { project = w.trim(); return ""; }).trim();
+  text = text.replace(/\bp([1-4])\b/gi, (_, n) => { priority = parseInt(n, 10); return ""; }).trim();
+  text = text.replace(/\s{2,}/g, " ").trim();
+
+  return { title: text, notes, project, priority };
 }

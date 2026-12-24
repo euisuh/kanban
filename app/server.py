@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 import json
 import math
 import mimetypes
@@ -19,7 +20,7 @@ from threading import BoundedSemaphore, Lock, Timer
 from time import monotonic
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .flow import flow_stats
+from .flow import flow_stats, stuck_cards
 from .storage import _validate_card, BoardConflict, BoardQuotaError, BoardStore, default_board, CardNotFound, DEMO_MAX_BYTES, HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT, UPLOAD_BACKGROUND_RE
 from .trello import convert_trello
 
@@ -161,19 +162,25 @@ _store_cache_lock = Lock()
 
 
 def _parse_credentials() -> dict[str, str] | None:
+    return _parse_credentials_cached(
+        os.environ.get("KANBAN_CREDENTIALS", ""), os.environ.get("KANBAN_CREDENTIAL", "")
+    )
+
+
+@lru_cache(maxsize=8)  # keyed on the raw env values: parsed and warned about once, not per request
+def _parse_credentials_cached(raw: str, single: str) -> dict[str, str] | None:
     """Return {username: password} dict, or None if no credential env vars set.
 
     Returns None  → no-auth mode (open access).
     Returns {}    → credentials configured but all malformed → fail closed.
     Returns {...} → valid credentials.
     """
-    raw = os.environ.get("KANBAN_CREDENTIALS", "")
     if raw:
         result: dict[str, str] = {}
         for entry in raw.split(","):
             entry = entry.strip()
             if ":" not in entry:
-                print(f"WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
+                print("WARNING: malformed KANBAN_CREDENTIALS entry (no colon), skipping")
                 continue
             username, password = entry.split(":", 1)
             if not password:
@@ -189,7 +196,6 @@ def _parse_credentials() -> dict[str, str] | None:
             result[username] = password
         return result  # may be empty dict → fail closed
     # backward compat: single credential
-    single = os.environ.get("KANBAN_CREDENTIAL", "")
     if single:
         if ":" not in single:
             print("WARNING: malformed KANBAN_CREDENTIAL (no colon) — auth disabled, fail closed")
@@ -198,7 +204,7 @@ def _parse_credentials() -> dict[str, str] | None:
         if not password.strip():
             raise ValueError("KANBAN_CREDENTIAL password must be nonempty")
         if not username or not _USERNAME_RE.match(username):
-            print(f"WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
+            print("WARNING: invalid username in KANBAN_CREDENTIAL — fail closed")
             return {}
         return {username: password}
     return None  # no credential vars set → no-auth mode
@@ -397,6 +403,16 @@ class KanbanHandler(BaseHTTPRequestHandler):
                 raise ValueError(f"since >= 0 and 1 <= limit <= {HISTORY_MAX_LIMIT} required")
             self._json(HTTPStatus.OK, store.history(since, limit), send_body=send_body)
             return
+        if path == "/api/stuck":
+            try:
+                min_days = float(parse_qs(parsed.query).get("min_days", ["3"])[0])
+            except ValueError:
+                raise ValueError("min_days must be a number") from None
+            if not 0 <= min_days < 36500:
+                raise ValueError("min_days must be between 0 and 36500")
+            cards = store.load()["cards"]
+            self._json(HTTPStatus.OK, stuck_cards(cards, store.iter_history(), time.time(), min_days), send_body=send_body)
+            return
         if path == "/api/flow":
             self._json(HTTPStatus.OK, flow_stats(store.iter_history(), now=time.time()), send_body=send_body)
             return
@@ -518,8 +534,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
         if path == "/api/cards/restore":
             payload = self._payload()
-            card_id = store.restore_card(payload.get("card"), payload.get("beforeId"))
-            self._json(HTTPStatus.CREATED, {"id": card_id})
+            with store.lock:
+                card_id = store.restore_card(payload.get("card"), payload.get("beforeId"))
+                revision = store.revision
+            self._json(HTTPStatus.CREATED, {"id": card_id}, etag=f'"{revision}"')
             return
 
         if path == "/api/cards":
@@ -710,6 +728,22 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return None
 
+    def _host_allowed(self) -> bool:
+        """Reject a Host header that is not ours, so a DNS-rebound page cannot talk to the board.
+
+        Loopback names and KANBAN_HOST always pass (health checks, local proxies); KANBAN_ORIGIN adds
+        its host. A request with no Host (HTTP/1.0) cannot come from a browser."""
+        hosts = self.headers.get_all("host", [])
+        if not hosts:
+            return True
+        try:
+            host = urlparse(f"//{hosts[0]}").hostname if len(hosts) == 1 else None
+        except ValueError:
+            host = None
+        allowed = {"localhost", "127.0.0.1", "::1", os.environ.get("KANBAN_HOST", "127.0.0.1").lower()}
+        allowed.add((urlparse(os.environ.get("KANBAN_ORIGIN", "")).hostname or "").lower())
+        return host is not None and host.lower() in allowed
+
     def _check_origin(self) -> bool:
         origins = self.headers.get_all("origin", [])
         expected = os.environ.get("KANBAN_ORIGIN") or f"http://{self.headers.get('host', '')}"
@@ -808,8 +842,8 @@ class KanbanHandler(BaseHTTPRequestHandler):
         self.send_header("x-frame-options", "DENY")
         self.send_header("content-security-policy",
                          f"frame-ancestors 'none'; default-src 'self'; img-src {images}; "
-                         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-                         "font-src 'self' https://fonts.gstatic.com")
+                         "style-src 'self' 'unsafe-inline' ; "
+                         "font-src 'self'")
 
     def _json(
         self, status: HTTPStatus, body: object | None, send_body: bool = True, attachment: bool = False,
@@ -840,10 +874,16 @@ class KanbanHandler(BaseHTTPRequestHandler):
         super().send_response(*args, **kwargs)
 
     def parse_request(self) -> bool:
+        ok = False
         try:
-            return super().parse_request()  # reads the headers
+            ok = super().parse_request()  # reads the headers
         finally:
             self._header_timer.cancel()
+        if ok and not self._host_allowed():
+            self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "Host not allowed; set KANBAN_ORIGIN"})
+            self.close_connection = True
+            return False
+        return ok
 
     def _abort_slow_request(self) -> None:
         try:

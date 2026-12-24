@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from app import storage
+from app.flow import flow_stats
 from app.storage import BoardConflict, BoardQuotaError, BoardStore
 
 
@@ -219,6 +220,8 @@ def test_flow_stats_lead_cycle_and_restore():
     assert stats["cycleTime"]["p85"] == 6.0
     assert stats["daysInColumn"]["doing"] == 3.0 and stats["daysInColumn"]["todo"] == 1.0
     assert flow_stats([])["leadTime"] == {"count": 0, "p50": None, "p85": None}
+    assert stats["cycleSamples"] == [{"ts": 7 * DAY, "days": 6.0}]
+    assert flow_stats([])["cycleSamples"] == []
 
 
 def test_flow_stats_delete_keeps_times_and_restore_keeps_completion():
@@ -251,8 +254,18 @@ def test_merged_done_cards_do_not_get_zero_lead_time(tmp_path):
     assert flow_stats(store.iter_history())["leadTime"]["count"] == 0
 
 
+def test_history_keeps_several_generations_and_flow_sees_oldest(tmp_path, monkeypatch):
+    store = BoardStore(tmp_path / "board.json")
+    first = store.create_card("first", "", "doing")
+    store.move_card({"id": first["id"], "column": "done"})
+    monkeypatch.setattr(storage, "HISTORY_MAX_BYTES", 1)
+    for i in range(3):
+        store.create_card(f"c{i}", "", "todo")  # each write rotates
+    assert tmp_path.joinpath("history.jsonl.3").exists()  # first card's events are two generations back
+    assert flow_stats(store.iter_history())["cycleTime"]["count"] == 1
+
+
 def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monkeypatch):
-    from app.flow import flow_stats
     store = BoardStore(tmp_path / "board.json")
     store.create_card("seed", "", "todo")
     card = store.create_card("one", "", "todo")
@@ -265,6 +278,42 @@ def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monke
     store.import_board(backup, if_match=f'"{store.revision}"')  # same card IDs: log survives
     assert list(store.iter_history()) == before
     other = {**backup, "cards": backup["cards"][:1]}
-    store.import_board(other, if_match=f'"{store.revision}"')  # different board: rotated
-    assert store.history_path.with_name("history.jsonl.1").exists()  # old log kept as .1
-    assert store.history() == []
+    store.import_board(other, if_match=f'"{store.revision}"')  # overlapping IDs: normal diff, log kept
+    assert not store.history_path.with_name("history.jsonl.replaced").exists()
+    assert [e["kind"] for e in store.iter_history()][-1] == "delete"
+
+
+def test_import_of_disjoint_board_resets_flow_stats(tmp_path):
+    from app.flow import DAY, flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    card = store.create_card("old", "", "doing")
+    store.update_card(card["id"], {"column": "done"})
+    backup = store.load()
+    fresh = {**backup, "cards": [{"id": "fresh", "title": "new", "column": "todo"}]}
+    store.import_board(fresh, if_match=f'"{store.revision}"')
+    assert list(tmp_path.glob("history.jsonl.replaced.*"))
+    events = list(store.iter_history())
+    assert {e["card"] for e in events} == {"fresh"} and events[0]["kind"] == "import"
+    stats = flow_stats(events, now=events[0]["ts"] + 10 * DAY)
+    assert stats["cycleTime"]["count"] == 0 and stats["daysInColumn"]["todo"] == 10.0
+    assert stats["daysInColumn"]["done"] == 0.0
+
+
+def test_overlapping_restore_excludes_done_cards_from_lead_time(tmp_path):
+    from app.flow import flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    backup = store.load()  # keeps the welcome card, so IDs overlap
+    backup["cards"].append({"id": "old1", "title": "old", "column": "done"})
+    store.import_board(backup, if_match=f'"{store.revision}"')
+    events = list(store.iter_history())
+    assert [e["kind"] for e in events if e["card"] == "old1"] == ["import"]
+    assert flow_stats(events)["leadTime"]["count"] == 0
+
+
+def test_second_disjoint_restore_keeps_first_archive(tmp_path):
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    for name in ("a", "b"):
+        store.import_board({**store.load(), "cards": [{"id": name, "title": name, "column": "todo"}]}, if_match=f'"{store.revision}"')
+    assert len(list(tmp_path.glob("history.jsonl.replaced.*"))) == 2

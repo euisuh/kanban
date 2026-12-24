@@ -1,0 +1,4 @@
+[console_scripts]
+kanban = app.cli:main
+kanban-mcp = app.mcp:main
+kanban-server = app.server:main

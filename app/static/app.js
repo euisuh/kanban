@@ -1,4 +1,4 @@
-import { deliveryForecast, flowSummary, mountedPath } from "./board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath, mulberry32, parseQuickAdd } from "./board-flow.mjs";
 
 /* ============================================================
    Kanban — Triage design system, vanilla JS
@@ -99,27 +99,6 @@ let priFilter  = new Set();
 // background panel draft state
 let bgRevision = 0;
 let bgDraft = { mode: "none", value: "", scrim: 30, uploadDataUrl: "" };
-
-// ── Quick-add parser ──────────────────────────────────────────
-
-function parseQuickAdd(raw) {
-  let text = raw;
-  let notes = "";
-  let project = "";
-  let priority = 3;
-
-  const pipeIdx = text.indexOf("|");
-  if (pipeIdx !== -1) {
-    notes = text.slice(pipeIdx + 1).trim();
-    text  = text.slice(0, pipeIdx).trim();
-  }
-
-  text = text.replace(/@(\S+)/g, (_, w) => { project = w.trim(); return ""; }).trim();
-  text = text.replace(/\bp([1-4])\b/gi, (_, n) => { priority = parseInt(n, 10); return ""; }).trim();
-  text = text.replace(/\s{2,}/g, " ").trim();
-
-  return { title: text, notes, project, priority };
-}
 
 // ── Filtering / sorting ───────────────────────────────────────
 
@@ -246,11 +225,54 @@ const flowDetails = forecastEl.closest("details");
 
 function renderForecast() {
   if (!flowDetails.open) return;
-  forecastEl.textContent = deliveryForecast(board);
+  forecastEl.textContent = deliveryForecast(board, undefined, mulberry32(Number(boardTag?.slice(1, -1)) || 0));
   forecastEl.hidden = !forecastEl.textContent;
 }
 
 flowDetails.addEventListener("toggle", renderForecast);
+
+// Cycle-time scatter (one dot per finished card, p50/p85 lines) from /api/flow, drawn as plain SVG.
+const cycleChartEl = document.getElementById("cycle-chart");
+
+function drawCycleChart(flow) {
+  const dots = flow.cycleSamples || [];
+  cycleChartEl.hidden = dots.length < 2;
+  if (cycleChartEl.hidden) return;
+  const ns = "http://www.w3.org/2000/svg", W = 480, H = 160, pad = 28;
+  const t0 = dots[0].ts, span = Math.max(1, dots[dots.length - 1].ts - t0);
+  const top = Math.max(flow.cycleTime.p85 || 0, ...dots.map((d) => d.days), 0.1);
+  const x = (ts) => pad + ((ts - t0) / span) * (W - pad - 8);
+  const y = (days) => H - pad - (days / top) * (H - pad - 8);
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `Cycle time per finished card: median ${flow.cycleTime.p50} days, 85th percentile ${flow.cycleTime.p85} days`);
+  const add = (tag, attrs, text) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text) el.textContent = text;
+    svg.append(el);
+  };
+  add("line", { x1: pad, y1: H - pad, x2: W - 8, y2: H - pad, stroke: "currentColor", opacity: 0.3 });
+  for (const [label, days] of [["p50", flow.cycleTime.p50], ["p85", flow.cycleTime.p85]]) {
+    add("line", { x1: pad, y1: y(days), x2: W - 8, y2: y(days), stroke: "currentColor", "stroke-dasharray": "4 3", opacity: 0.6 });
+    add("text", { x: W - 8, y: y(days) - 3, "text-anchor": "end", "font-size": 10, fill: "currentColor" }, `${label} ${days}d`);
+  }
+  for (const d of dots) add("circle", { cx: x(d.ts), cy: y(d.days), r: 3, fill: "currentColor", opacity: 0.8 });
+  add("text", { x: 2, y: 12, "font-size": 10, fill: "currentColor" }, `${top.toFixed(1)}d`);
+  const cap = document.createElement("figcaption");
+  cap.textContent = "Cycle time per finished card, by completion date";
+  cycleChartEl.replaceChildren(svg, cap);
+}
+
+flowDetails.addEventListener("toggle", async () => {
+  if (!flowDetails.open) return;
+  try {
+    drawCycleChart(await api("/api/flow"));
+  } catch {
+    cycleChartEl.hidden = true;
+  }
+});
 
 function render() {
   renderProjFilterChips();
@@ -543,6 +565,7 @@ function showUndo(card) {
         method: "POST",
         body: JSON.stringify({ card, beforeId: next ? next.id : null }),
       });
+      forceRefresh = true;  // the restore advanced boardTag; the local board still lacks the card
       await refreshBoard();
     } catch (err) {
       console.error("Undo failed:", err);
@@ -1211,9 +1234,13 @@ clearBtn.addEventListener("click", () => {
 // ── Theme toggle ──────────────────────────────────────────────
 
 const themeBtn = document.getElementById("theme-toggle");
+const savedTheme = localStorage.getItem("theme");
+document.documentElement.dataset.theme = savedTheme === "light" || savedTheme === "dark"
+  ? savedTheme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 themeBtn.addEventListener("click", () => {
   const html = document.documentElement;
   html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("theme", html.dataset.theme);
 });
 
 // ── Keyboard shortcuts ────────────────────────────────────────
@@ -1275,15 +1302,24 @@ async function refreshBoard() {
   if (focusedCard) boardEl.querySelector(`.card[data-id="${CSS.escape(focusedCard.dataset.id)}"] .title`)?.focus();
 }
 
+let eventsDelay = 3000;
+
 function connectEvents() {
   const events = new EventSource(mountedPath(`/api/events?${boardTag.slice(1, -1)}`, document.baseURI));
+  let opened = false;
+  events.onopen = () => {
+    opened = true;
+    eventsDelay = 3000;
+  };
   events.onmessage = ({ data }) => {
     if (`"${data}"` !== boardTag) scheduleRefresh();
   };
   events.onerror = () => {
     if (events.readyState === EventSource.CLOSED) {
-      scheduleRefresh();
-      setTimeout(connectEvents, 3000);
+      // Never opened = busy (503) or unreachable: back off and skip the full-board refetch.
+      if (opened) scheduleRefresh();
+      setTimeout(connectEvents, eventsDelay);
+      eventsDelay = Math.min(eventsDelay * 2, 60000);
     }
   };
 }

@@ -318,7 +318,6 @@ def test_upload_valid_image(tmp_path: Path) -> None:
     server, thread, port = _start(tmp_path)
     try:
         png_bytes = _png_bytes()
-        boundary = b"testboundary"
         body = (
             b"--testboundary\r\n"
             b'Content-Disposition: form-data; name="file"; filename="test.png"\r\n'
@@ -495,7 +494,7 @@ def test_oversized_json_body_rejected(tmp_path: Path) -> None:
 
         with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
             sock.sendall(
-                b"POST /api/cards HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                b"POST /api/cards HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 2097152\r\n\r\n"
             )
             with http.client.HTTPResponse(sock) as reply:
@@ -1318,7 +1317,10 @@ def test_history_limit_since_and_rotation_on_replace(running_board):
     assert len(request(port, "GET", "/api/history")[1]) == 3  # same card IDs: the log is kept
     other = {**backup, "cards": backup["cards"][:1]}
     assert request(port, "POST", "/api/board/import", other, if_match=board_etag(port))[0] == 200
-    assert request(port, "GET", "/api/history")[1] == []  # a different board rotates the log
+    assert len(request(port, "GET", "/api/history")[1]) == 3 + len(backup["cards"]) - 1  # overlapping IDs: deletes are logged, log kept
+    disjoint = {**backup, "cards": [{"id": "fresh", "title": "new", "column": "todo"}]}
+    assert request(port, "POST", "/api/board/import", disjoint, if_match=board_etag(port))[0] == 200
+    assert [e["card"] for e in request(port, "GET", "/api/history")[1]] == ["fresh"]  # a different board resets the log
 
 
 def test_trello_merge_maps_lists_and_drops_bad_due(running_board):
@@ -1392,3 +1394,111 @@ def test_slow_header_trickle_is_cut_off_by_total_deadline(running_board, monkeyp
             except OSError:
                 closed = True
         assert closed and time.monotonic() - started < 2.0
+
+
+def test_foreign_host_header_is_rejected_even_with_matching_origin(running_board):
+    port = running_board
+    headers = {"Host": "evil.test:8080", "Origin": "http://evil.test:8080", "Content-Type": "application/json"}
+    assert raw_request(port, "GET", "/api/board", headers)[0] == 421
+    assert raw_request(port, "POST", "/api/cards", headers, '{"title":"x"}')[0] == 421
+    assert raw_request(port, "GET", "/api/board", {"Host": f"localhost:{port}"})[0] == 200
+    assert raw_request(port, "GET", "/api/board", {"Host": f"[::1]:{port}"})[0] == 200
+
+
+def test_configured_origin_sets_the_allowed_host(running_board, monkeypatch):
+    port = running_board
+    monkeypatch.setenv("KANBAN_ORIGIN", "https://board.example")
+    assert raw_request(port, "GET", "/api/board", {"Host": "board.example"})[0] == 200
+    assert raw_request(port, "GET", "/api/board", {"Host": "evil.test"})[0] == 421
+
+
+def test_malformed_credentials_warn_once(monkeypatch, capsys):
+    from app import server
+    monkeypatch.setenv("KANBAN_CREDENTIALS", "nocolon,alice:pw")
+    for _ in range(3):
+        assert server._parse_credentials() == {"alice": "pw"}
+    assert capsys.readouterr().out.count("WARNING") == 1
+
+
+def test_restore_returns_current_etag(running_board):
+    port = running_board
+    ids = [request(port, "POST", "/api/cards", {"title": t, "column": "todo"})[1]["id"] for t in "abc"]
+    card = next(c for c in request(port, "GET", "/api/board")[1]["cards"] if c["id"] == ids[1])
+    assert delete_request(port, f"/api/cards/{ids[1]}")[0] in (200, 204)
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
+        conn.request("POST", "/api/cards/restore", json.dumps({"card": card, "beforeId": ids[2]}),
+                     {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 201
+        assert response.getheader("ETag") == board_etag(port)
+
+
+def test_cli_markdown_import_ids_ignore_file_location(running_board, tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first, second = tmp_path / "a" / "TODO.md", tmp_path / "b" / "TODO.md"
+    first.write_text("- [ ] Same task\n", encoding="utf-8")
+    second.write_text("- [ ] Same task\n", encoding="utf-8")
+    cmd = [sys.executable, "-m", "app.cli", "--url", f"http://127.0.0.1:{running_board}", "import", "--from", "markdown"]
+    assert subprocess.check_output([*cmd, str(first)], text=True).strip() == "Imported 1 cards"
+    assert subprocess.check_output([*cmd, str(second)], text=True).strip() == "Imported 0 cards"
+    assert subprocess.check_output([*cmd, "--namespace", "other", str(second)], text=True).strip() == "Imported 1 cards"
+
+
+def test_mcp_server_lists_adds_and_moves_with_conflicts(running_board):
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_cards", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "add_card", "arguments": {"card": "Agent task @Bot p2", "column": "todo"}}},
+    ]
+
+    def session(lines):
+        out = subprocess.run([sys.executable, "-m", "app.mcp", "--url", f"http://127.0.0.1:{running_board}"],
+                             input="".join(json.dumps(m) + "\n" for m in lines), capture_output=True, text=True, check=True)
+        return [json.loads(line) for line in out.stdout.splitlines()]
+
+    replies = session(msgs)
+    assert [r["id"] for r in replies] == [1, 2, 3, 4]  # the notification gets no reply
+    assert {t["name"] for t in replies[1]["result"]["tools"]} == {"list_cards", "add_card", "move_card", "stuck_cards", "search_cards", "flow_stats"}
+    stale = json.loads(replies[2]["result"]["content"][0]["text"])["revision"]
+    card_id = json.loads(replies[3]["result"]["content"][0]["text"])["id"]
+    assert request(running_board, "PATCH", f"/api/cards/{card_id}", {"title": "Human edit"})[0] == 200
+    call = lambda i, args: {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "move_card", "arguments": args}}
+    stale_move, fresh_move = session([call(5, {"id": card_id, "column": "doing", "revision": stale}),
+                                      call(6, {"id": card_id, "column": "doing"})])
+    assert stale_move["result"]["isError"] and "HTTP 409" in stale_move["result"]["content"][0]["text"]
+    assert not fresh_move["result"]["isError"]
+    assert "no conflict protection" in json.loads(fresh_move["result"]["content"][0]["text"])["warning"]
+    _, board = request(running_board, "GET", "/api/board")
+    assert next(c for c in board["cards"] if c["id"] == card_id)["column"] == "doing"
+
+
+def test_mcp_negotiates_protocol_and_rejects_bad_params():
+    from app.mcp import PROTOCOLS, handle
+    init = lambda v: handle(None, {"id": 1, "method": "initialize", "params": {"protocolVersion": v}})["result"]["protocolVersion"]
+    assert init("2024-11-05") == "2024-11-05" and init("1999-01-01") == PROTOCOLS[0]
+    assert handle(None, {"id": 2, "method": "tools/call", "params": "x"})["error"]["code"] == -32602
+
+
+def test_mcp_stuck_cards_and_basic_auth(running_board):
+    out = subprocess.run([sys.executable, "-m", "app.mcp", "--url", f"http://127.0.0.1:{running_board}", "--user", "u"],
+                         input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                           "params": {"name": "stuck_cards", "arguments": {"min_days": 0}}}) + "\n",
+                         capture_output=True, text=True, check=True, env={**os.environ, "KANBAN_MCP_PASSWORD": "pw"})
+    assert json.loads(out.stdout)["result"]["isError"] is False
+
+
+def test_api_stuck_reads_rotated_history(running_board, tmp_path):
+    port = running_board
+    card = request(port, "POST", "/api/cards", {"title": "old", "column": "doing"})[1]
+    log = next(tmp_path.rglob("history.jsonl"))
+    old = {"card": card["id"], "from": None, "to": "doing", "ts": time.time() - 30 * 86400, "kind": "create"}
+    log.with_name("history.jsonl.1").write_text(json.dumps(old) + "\n")
+    log.write_text(json.dumps({"card": "other", "from": None, "to": "todo", "ts": time.time(), "kind": "create"}) + "\n")
+    status, stuck = request(port, "GET", "/api/stuck?min_days=3")
+    assert status == 200 and [c["id"] for c in stuck] == [card["id"]] and stuck[0]["days"] >= 29
+    assert request(port, "GET", "/api/stuck?min_days=x")[0] == 400

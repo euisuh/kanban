@@ -38,6 +38,7 @@ def flow_stats(events: Iterable[dict[str, Any]], now: float | None = None) -> di
                 continue  # restored into done: keep the original completion
             state["lead"] = event["ts"] - state["start"] if state["start"] is not None else None
             state["cycle"] = event["ts"] - state["doing"] if state["doing"] is not None else None
+            state["doneAt"] = event["ts"]
         elif event["to"] is not None and (kind == "restore" or event["from"] == "done"):
             state["lead"] = state["cycle"] = None  # reopened: not finished
     if now is not None:
@@ -47,7 +48,24 @@ def flow_stats(events: Iterable[dict[str, Any]], now: float | None = None) -> di
     def summary(key: str) -> dict[str, Any]:
         values = [s[key] for s in cards.values() if s.get(key) is not None]
         return {"count": len(values), "p50": _p(values, 50), "p85": _p(values, 85)}
+    # one dot per finished card for the cycle-time scatter in the UI, oldest completion first
+    samples = sorted((s["doneAt"], s["cycle"]) for s in cards.values() if s.get("cycle") is not None)
     return {
+        "cycleSamples": [{"ts": ts, "days": round(sec / DAY, 2)} for ts, sec in samples],
         "leadTime": summary("lead"), "cycleTime": summary("cycle"),
         "daysInColumn": {col: round(sec / DAY, 1) for col, sec in in_column.items()},
     }
+
+
+def stuck_cards(cards: list[dict[str, Any]], events: Iterable[dict[str, Any]], now: float, min_days: float = 3) -> list[dict[str, Any]]:
+    """Cards not in done whose last logged column change is at least `min_days` old, oldest first."""
+    since: dict[str, float] = {}
+    for event in events:
+        if event.get("to") is not None:
+            since[event["card"]] = max(since.get(event["card"], 0), event["ts"])
+    out = []
+    for card in cards:
+        ts = since.get(card["id"], card.get("createdAt"))  # no logged event (rotated away): at least as old as createdAt
+        if card["column"] != "done" and isinstance(ts, (int, float)) and (now - ts) / DAY >= min_days:
+            out.append({"id": card["id"], "title": card["title"], "column": card["column"], "days": round((now - ts) / DAY, 1)})
+    return sorted(out, key=lambda c: -c["days"])

@@ -51,6 +51,11 @@ def test_board_workflow(running_board):
         page.reload()
         expect(card).to_contain_text("Saved title")
 
+        page.locator("#theme-toggle").click()
+        chosen = page.evaluate("document.documentElement.dataset.theme")
+        page.reload()
+        assert page.evaluate("document.documentElement.dataset.theme") == chosen  # theme survives reload
+
         grip = card.locator(".card-grip")
         todo = page.locator('[data-col-id="todo"]')
         page.evaluate("""

@@ -18,8 +18,8 @@ MAX_BATCH = 500  # matches the server's per-request limit
 
 def parse_quick_add(raw):
     text, _, notes = raw.partition("|")
-    projects = re.findall(r"@(\S+)", text)
-    text = re.sub(r"@(\S+)", "", text)
+    projects = re.findall(r"(?<!\S)@(\S+)", text)  # not inside bob@example.com
+    text = re.sub(r"(?<!\S)@(\S+)", "", text)
     priorities = re.findall(r"\bp([1-4])\b", text, re.IGNORECASE)
     text = re.sub(r"\bp[1-4]\b", "", text, flags=re.IGNORECASE)
     return {
@@ -69,6 +69,7 @@ def main():
     import_command = commands.add_parser("import")
     import_command.add_argument("--from", dest="source", choices=["markdown"], required=True)
     import_command.add_argument("file", type=Path)
+    import_command.add_argument("--namespace", help="ID namespace (default: the file name); keep it to re-import a moved file")
     preview = commands.add_parser("preview-trello", help="Convert a Trello JSON export to a Kanban backup")
     preview.add_argument("file", type=Path)
     preview.add_argument("--list", dest="mappings", action="append", default=[], metavar="NAME=COLUMN")
@@ -108,7 +109,7 @@ def main():
                 if not title or len(title) > LIMITS["title"]:
                     parser.exit(1, f"{args.file}:{number}: task title must be 1–{LIMITS['title']} characters\n")
                 seen[title] = seen.get(title, 0) + 1  # stable ID: same file, title and occurrence
-                key = f"{args.file.resolve()}\0{title}\0{seen[title]}"
+                key = f"{args.namespace or args.file.name}\0{title}\0{seen[title]}"
                 tasks.append({"id": "md" + hashlib.sha256(key.encode()).hexdigest()[:30], "title": title,
                               "column": "done" if checked != " " else "backlog"})
             if not tasks:

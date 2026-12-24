@@ -632,3 +632,18 @@ a.btn { text-decoration: none; }
 .flow p {
   margin: 6px 0;
 }
+
+.flow figure {
+  margin: 6px 0;
+  max-width: 480px;
+}
+
+.flow figure svg {
+  width: 100%;
+  height: auto;
+}
+
+.flow figcaption {
+  font-size: 0.8125rem;
+  opacity: 0.75;
+}
