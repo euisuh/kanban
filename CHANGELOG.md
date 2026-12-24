@@ -5,8 +5,18 @@ Releases use [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+### Fixed
+
+- Restoring a backup with a different board no longer feeds the old board's events into flow stats; overlapping backups keep the log and record deletions.
+- `POST /api/cards/restore` returns an `ETag`.
+- The delivery forecast is seeded by the board revision, so it only changes when the board does.
+- Live sync backs off (3 s up to 60 s) when slots are full instead of refetching the board.
+- Markdown import IDs use the file name, not its absolute path; `--namespace` overrides it.
+- The theme choice persists and follows `prefers-color-scheme` on first visit.
+
 ### Added
 
+- MCP stdio server (`python -m app.mcp`) with `list_cards`, `add_card`, `move_card` and `flow_stats`; `move_card` honours If-Match revisions.
 - Five-column Kanban board with touch drag, swipe navigation, filters, and quick-add.
 - Custom image backgrounds with presets, file uploads, and adjustable scrim.
 - Separate public demo mount, per-user boards, and optional HTTP Basic Auth.

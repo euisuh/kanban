@@ -524,8 +524,10 @@ class KanbanHandler(BaseHTTPRequestHandler):
 
         if path == "/api/cards/restore":
             payload = self._payload()
-            card_id = store.restore_card(payload.get("card"), payload.get("beforeId"))
-            self._json(HTTPStatus.CREATED, {"id": card_id})
+            with store.lock:
+                card_id = store.restore_card(payload.get("card"), payload.get("beforeId"))
+                revision = store.revision
+            self._json(HTTPStatus.CREATED, {"id": card_id}, etag=f'"{revision}"')
             return
 
         if path == "/api/cards":

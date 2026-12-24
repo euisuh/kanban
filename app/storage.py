@@ -217,9 +217,12 @@ class BoardStore:
                     os.unlink(tmp_name)
             self._revision = board["revision"]
             if not self.demo:
-                same_ids = {c["id"] for c in previous["cards"]} == {c["id"] for c in board["cards"]}
-                if replace and not same_ids:
-                    self._rotate_history()  # a different board: old IDs mean nothing here
+                old_ids = {c["id"] for c in previous["cards"]}
+                if replace and old_ids and old_ids.isdisjoint(c["id"] for c in board["cards"]):
+                    # A different board: old IDs mean nothing here. Archive the log where
+                    # iter_history never reads it, and log the new cards as imports.
+                    self._archive_history()
+                    self._log_moves([], board["cards"], imported=True)
                 elif existed:  # a new file's first save is not a creation event; an empty board's is
                     self._log_moves(previous["cards"], board["cards"], restored, imported)
             self._changed.notify_all()
@@ -252,9 +255,17 @@ class BoardStore:
                 pass  # history must never fail a board write
 
     def _rotate_history(self) -> None:
-        """A restored backup invalidates logged card IDs: keep the old log as history.jsonl.1."""
+        """Size cap: keep one previous generation as history.jsonl.1 (still read by iter_history)."""
         try:
             os.replace(self.history_path, self.history_path.with_name("history.jsonl.1"))
+        except OSError:
+            pass  # no log yet, or best effort
+
+    def _archive_history(self) -> None:
+        """A restored disjoint board: park the old logs as history.jsonl.replaced, never read again."""
+        try:
+            self.history_path.with_name("history.jsonl.1").unlink(missing_ok=True)
+            os.replace(self.history_path, self.history_path.with_name("history.jsonl.replaced"))
         except OSError:
             pass  # no log yet, or best effort
 

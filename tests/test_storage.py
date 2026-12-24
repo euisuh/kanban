@@ -267,7 +267,23 @@ def test_flow_reads_rotated_log_and_backup_restore_keeps_history(tmp_path, monke
     store.import_board(backup, if_match=f'"{store.revision}"')  # same card IDs: log survives
     assert list(store.iter_history()) == before
     other = {**backup, "cards": backup["cards"][:1]}
-    store.import_board(other, if_match=f'"{store.revision}"')  # different board: rotated
-    assert store.history_path.with_name("history.jsonl.1").exists()  # old log kept as .1
-    assert store.history() == []
+    store.import_board(other, if_match=f'"{store.revision}"')  # overlapping IDs: normal diff, log kept
+    assert not store.history_path.with_name("history.jsonl.replaced").exists()
+    assert [e["kind"] for e in store.iter_history()][-1] == "delete"
 
+
+def test_import_of_disjoint_board_resets_flow_stats(tmp_path):
+    from app.flow import DAY, flow_stats
+    store = BoardStore(tmp_path / "board.json")
+    store.create_card("seed", "", "todo")
+    card = store.create_card("old", "", "doing")
+    store.update_card(card["id"], {"column": "done"})
+    backup = store.load()
+    fresh = {**backup, "cards": [{"id": "fresh", "title": "new", "column": "todo"}]}
+    store.import_board(fresh, if_match=f'"{store.revision}"')
+    assert store.history_path.with_name("history.jsonl.replaced").exists()
+    events = list(store.iter_history())
+    assert {e["card"] for e in events} == {"fresh"} and events[0]["kind"] == "import"
+    stats = flow_stats(events, now=events[0]["ts"] + 10 * DAY)
+    assert stats["cycleTime"]["count"] == 0 and stats["daysInColumn"]["todo"] == 10.0
+    assert stats["daysInColumn"]["done"] == 0.0

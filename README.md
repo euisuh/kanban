@@ -166,7 +166,11 @@ python -m app.cli export --format md > TODO.md
 python -m app.cli --url http://127.0.0.1:8097 export --format json > board.json
 ```
 
-Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Cards go to `POST /api/cards/batch` (500 per request) with IDs derived from the file path, title and occurrence, so repeating an import after a failure, or of the same file, adds only the missing cards. Editing a title makes it a new card.
+Markdown import appends cards for checkbox list lines in a UTF-8 file, using the line text as the title. Unchecked tasks go to Backlog and checked tasks go to Done with the import date as their completion date. Cards go to `POST /api/cards/batch` (500 per request) with IDs derived from the file name, title and occurrence (override the file name with `--namespace`), so repeating an import after a failure, or of the same file from another path, adds only the missing cards. Editing a title makes it a new card.
+
+### MCP server
+
+`python -m app.mcp --url http://127.0.0.1:8080` speaks MCP over stdio so an agent can use a running board alongside a human. Tools: `list_cards` (returns the board `revision`), `add_card`, `move_card` and `flow_stats`. Writes go through the HTTP API; pass the `revision` from `list_cards` to `move_card` and a card a human changed since then returns `HTTP 409` instead of being overwritten. With Basic Auth, add `--user NAME` and set `KANBAN_MCP_PASSWORD`.
 
 ### Import a Trello board
 
@@ -188,6 +192,7 @@ API clients can POST the Trello export to `/api/board/import?mode=merge&dry-run=
 app/
   server.py      # HTTP routing, auth, uploads, static file serving
   cli.py         # HTTP quick-add and Markdown/JSON export
+  mcp.py         # MCP stdio server for agents
   storage.py     # BoardStore — atomic JSON reads/writes, validation
   static/        # index.html, app.js, board-flow.mjs, styles.css
 tests/

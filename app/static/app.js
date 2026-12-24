@@ -1,4 +1,4 @@
-import { deliveryForecast, flowSummary, mountedPath } from "./board-flow.mjs";
+import { deliveryForecast, flowSummary, mountedPath, mulberry32 } from "./board-flow.mjs";
 
 /* ============================================================
    Kanban — Triage design system, vanilla JS
@@ -246,7 +246,7 @@ const flowDetails = forecastEl.closest("details");
 
 function renderForecast() {
   if (!flowDetails.open) return;
-  forecastEl.textContent = deliveryForecast(board);
+  forecastEl.textContent = deliveryForecast(board, undefined, mulberry32(Number(boardTag?.slice(1, -1)) || 0));
   forecastEl.hidden = !forecastEl.textContent;
 }
 
@@ -586,6 +586,7 @@ function showUndo(card) {
         method: "POST",
         body: JSON.stringify({ card, beforeId: next ? next.id : null }),
       });
+      forceRefresh = true;  // the restore advanced boardTag; the local board still lacks the card
       await refreshBoard();
     } catch (err) {
       console.error("Undo failed:", err);
@@ -1254,9 +1255,13 @@ clearBtn.addEventListener("click", () => {
 // ── Theme toggle ──────────────────────────────────────────────
 
 const themeBtn = document.getElementById("theme-toggle");
+const savedTheme = localStorage.getItem("theme");
+document.documentElement.dataset.theme = savedTheme === "light" || savedTheme === "dark"
+  ? savedTheme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 themeBtn.addEventListener("click", () => {
   const html = document.documentElement;
   html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("theme", html.dataset.theme);
 });
 
 // ── Keyboard shortcuts ────────────────────────────────────────
@@ -1318,15 +1323,24 @@ async function refreshBoard() {
   if (focusedCard) boardEl.querySelector(`.card[data-id="${CSS.escape(focusedCard.dataset.id)}"] .title`)?.focus();
 }
 
+let eventsDelay = 3000;
+
 function connectEvents() {
   const events = new EventSource(mountedPath(`/api/events?${boardTag.slice(1, -1)}`, document.baseURI));
+  let opened = false;
+  events.onopen = () => {
+    opened = true;
+    eventsDelay = 3000;
+  };
   events.onmessage = ({ data }) => {
     if (`"${data}"` !== boardTag) scheduleRefresh();
   };
   events.onerror = () => {
     if (events.readyState === EventSource.CLOSED) {
-      scheduleRefresh();
-      setTimeout(connectEvents, 3000);
+      // Never opened = busy (503) or unreachable: back off and skip the full-board refetch.
+      if (opened) scheduleRefresh();
+      setTimeout(connectEvents, eventsDelay);
+      eventsDelay = Math.min(eventsDelay * 2, 60000);
     }
   };
 }
